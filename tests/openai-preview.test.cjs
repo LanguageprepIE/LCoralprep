@@ -12,10 +12,10 @@ const success=(text='Bien.',input=mod(),output=mod())=>({ok:true,status:200,json
  status:'completed',moderation:{input,output},
  output:[{type:'message',content:[{type:'output_text',text}]}]
 })});
-function setup(fetcher,env={OPENAI_API_KEY:'synthetic-openai',GEMINI_API_KEY:'synthetic-gemini'}){
+function setup(fetcher,env={OPENAI_API_KEY:'synthetic-openai',GEMINI_API_KEY:'synthetic-gemini'},startTimer=()=>1){
  const calls=[];
  const ctx=vm.createContext({Buffer,AbortController,process:{env},console:{warn(){}},
- fetch:async(...args)=>{calls.push(args);return fetcher(...args)},setTimeout:()=>1,clearTimeout(){}});
+ fetch:async(...args)=>{calls.push(args);return fetcher(...args)},setTimeout:startTimer,clearTimeout});
  vm.runInContext(code.replace('export const handler','const handler')+'\nglobalThis.run=handler;',ctx);
  return {run:ctx.run,calls};
 }
@@ -143,4 +143,32 @@ test('Safety messages distinguish emergency, false positives and downtime withou
  assert.ok(ui.includes('This may be a mistake'));
  assert.ok(ui.includes('LCorals does not send alerts'));
  assert.ok(!ui.includes('alert a teacher automatically'));
+});
+
+test('an input support decision survives incomplete output and a missing output classification', async () => {
+ const backend = setup(() => ({ok:true,status:200,json:async()=>({
+  status:'incomplete',output:[],moderation:{input:mod({'self-harm/intent':true})}
+ })}));
+ const response = await backend.run(event('Fictional test fixture'));
+ assert.equal(response.statusCode,422);
+ assert.equal(JSON.parse(response.body).error.code,'SAFETY_SUPPORT');
+});
+
+test('a malformed moderation result cannot release a completed response', async () => {
+ const backend = setup(() => success('Fictional test output',{type:'moderation_result',categories:[]},mod()));
+ const response = await backend.run(event('Fictional test fixture'));
+ assert.equal(response.statusCode,503);
+ assert.equal(JSON.parse(response.body).error.code,'SAFETY_UNAVAILABLE');
+});
+
+test('stalled OpenAI response bodies report timeouts rather than invalid JSON or a rate limit', async () => {
+ for (const status of [200,429]) {
+  const backend = setup((_url,{signal}) => ({
+   ok:status===200,status,json:()=>new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason)))
+  }),{OPENAI_API_KEY:'synthetic-openai'},callback=>setTimeout(callback,15));
+  const response = await backend.run(event('Fictional test fixture'));
+  assert.equal(response.statusCode,504);
+  assert.equal(JSON.parse(response.body).error.code,'OPENAI_TIMEOUT');
+  assert.equal(backend.calls.length,1);
+ }
 });

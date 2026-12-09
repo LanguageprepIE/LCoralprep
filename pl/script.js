@@ -469,7 +469,7 @@ function speakText() {
 let mockContext = '';
 function hasInformalAddress(text) {
   const words = text.toLowerCase().match(/\p{L}+/gu) || [];
-  return words.some(word => ['ty','twój','twoja','twoje','twojej','twoim','tobie','ciebie','masz','jesteś','chcesz','lubisz','myślisz','robisz','gracie','waszej','możesz','nauczyłeś','nauczyłaś','rozwinąłeś','rozwinęłaś'].includes(word));
+  return words.some(word => ['ty','twój','twoja','twoje','twojej','twoim','tobie','ciebie','cię','masz','jesteś','chcesz','lubisz','myślisz','robisz','gracie','waszej','możesz','nauczyłeś','nauczyłaś','rozwinąłeś','rozwinęłaś'].includes(word));
 }
 function currentMockQuestion() { return mockFollowUp || mockQuestions[mockIndex]; }
 function startMockExam() {
@@ -532,8 +532,9 @@ Previous conversation: ${JSON.stringify(mockEvaluations)}`);
       const text = reply.question.trim();
       if (text && !hasInformalAddress(text) && text.length <= 350 && !mockEvaluations.some(x => x.question === text) && text !== question.text) nextFollowUp = { text, section: question.section };
     } catch (error) {
-      // Keep the exam usable when the adaptive service is unavailable.
-      console.warn('Follow-up unavailable; moving to next topic.', error);
+      // Respect the safety or age decision before saving the answer or advancing.
+      if (['AGE_RESTRICTED', 'SAFETY_SUPPORT', 'SAFETY_BLOCKED', 'SAFETY_UNAVAILABLE'].includes(error?.code)) throw error;
+      console.warn('Follow-up unavailable; moving to next topic.');
     }
   }
   mockEvaluations.push({ question: question.text, answer, section: question.section });

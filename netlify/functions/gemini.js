@@ -19,13 +19,22 @@ function validationRequest(headers = {}) {
 async function modelPreflight() {
     if (!process.env.OPENAI_API_KEY) return reply(503, 'OPENAI_KEY_MISSING', messages.unavailable);
     try {
-        const response = await fetch('https://api.openai.com/v1/models/' + OPENAI_MODEL, {
-            headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
-            signal: AbortSignal.timeout(8000)
+        // The metadata endpoint can deny keys restricted to Responses. The
+        // input-token endpoint checks the model with no generation charge.
+        const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.OPENAI_API_KEY}` };
+        const metadata = await fetch('https://api.openai.com/v1/models/' + OPENAI_MODEL, {
+            headers, signal: AbortSignal.timeout(5500)
         });
-        if (!response.ok) return reply(503, 'OPENAI_MODEL_CHECK_' + response.status, messages.unavailable);
-        if ((await response.json())?.id !== OPENAI_MODEL)
-            return reply(503, 'OPENAI_MODEL_MISMATCH', messages.unavailable);
+        const response = await fetch('https://api.openai.com/v1/responses/input_tokens', {
+            method: 'POST', headers, signal: AbortSignal.timeout(6500),
+            body: JSON.stringify({ model: OPENAI_MODEL, input: 'Synthetic availability check.' })
+        });
+        const data = await response.json().catch(() => null);
+        const codes = ['insufficient_permissions','missing_scope','model_not_found','unsupported_country_region_territory','invalid_api_key','insufficient_quota','invalid_request_error'];
+        const code = [data?.error?.code, data?.error?.type].find(value => codes.includes(value)) || 'unclassified';
+        const status = { 'X-LCorals-Model-Metadata-Status': String(metadata.status) };
+        if (!response.ok || !Number.isSafeInteger(data?.input_tokens))
+            return reply(503, 'OPENAI_TOKEN_PREFLIGHT_' + response.status + '_' + code, messages.unavailable, status);
         return { statusCode: 204, headers: { 'Cache-Control': 'no-store', 'X-LCorals-Validated-Model': OPENAI_MODEL }, body: '' };
     } catch {
         return reply(503, 'OPENAI_MODEL_CHECK_FAILED', messages.unavailable);

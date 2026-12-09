@@ -8,6 +8,37 @@ const previewHost = (headers = {}) => {
     const host = Object.entries(headers).find(([key]) => key.toLowerCase() === 'host')?.[1] || '';
     return /^(?:deploy-preview-[0-9]+|[a-f0-9]{24})--lcorals\.netlify\.app$/i.test(host);
 };
+// Temporary Work 07 diagnostics on PR 27. GET retrieves metadata only.
+const OPENAI_MODEL = 'gpt-6-luna';
+function validationRequest(headers = {}) {
+    const normalized = Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]));
+    return normalized.host === 'deploy-preview-27--lcorals.netlify.app' &&
+        normalized['x-lcorals-validation'] === 'work-07';
+}
+
+async function modelPreflight() {
+    if (!process.env.OPENAI_API_KEY) return reply(503, 'OPENAI_KEY_MISSING', messages.unavailable);
+    try {
+        const response = await fetch('https://api.openai.com/v1/models/' + OPENAI_MODEL, {
+            headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+            signal: AbortSignal.timeout(8000)
+        });
+        if (!response.ok) return reply(503, 'OPENAI_MODEL_CHECK_' + response.status, messages.unavailable);
+        if ((await response.json())?.id !== OPENAI_MODEL)
+            return reply(503, 'OPENAI_MODEL_MISMATCH', messages.unavailable);
+        return { statusCode: 204, headers: { 'Cache-Control': 'no-store', 'X-LCorals-Validated-Model': OPENAI_MODEL }, body: '' };
+    } catch {
+        return reply(503, 'OPENAI_MODEL_CHECK_FAILED', messages.unavailable);
+    }
+}
+
+function validationUsage(usage) {
+    const input = usage?.input_tokens, output = usage?.output_tokens;
+    const cached = usage?.input_tokens_details?.cached_tokens ?? 0;
+    if (![input, output, cached].every(n => Number.isSafeInteger(n) && n >= 0)) return {};
+    return { 'X-LCorals-Validation-Usage': [input, output, cached].join(',') };
+}
+
 const MAX_OPENAI_PROMPT_CHARS = 180000;
 const MAX_OPENAI_OUTPUT_TOKENS = 3000;
 // Operational diagnostics only: never log prompts, replies, provider bodies or keys.
@@ -38,6 +69,7 @@ function validContents(contents) {
 }
 
 export const handler = async (event) => {
+    if (event.httpMethod === 'GET' && validationRequest(event.headers)) return modelPreflight();
     if (event.httpMethod !== 'POST') return reply(405, 'METHOD', messages.invalid, { Allow: 'POST' });
     const contentType = Object.entries(event.headers || {}).find(([key]) => key.toLowerCase() === 'content-type')?.[1] || '';
     if (!/^application\/json(?:\s*;|\s*$)/i.test(contentType)) return reply(415, 'CONTENT_TYPE', messages.invalid);
@@ -54,7 +86,7 @@ export const handler = async (event) => {
         const ageBand = Object.entries(event.headers || {}).find(([key]) => key.toLowerCase() === 'x-lcorals-age-band')?.[1];
         if (ageBand !== '18-plus' && ageBand !== '16-17-permission-declared') return reply(403, 'AGE_RESTRICTED', 'Please confirm your age group and, if aged 16–17, parental permission before using AI practice.');
         if (!process.env.OPENAI_API_KEY) return reply(503, 'OPENAI_KEY_MISSING', messages.unavailable);
-        return requestOpenAI(body.contents);
+        return requestOpenAI(body.contents, validationRequest(event.headers));
     }
 
     const apiKey = process.env.GEMINI_API_KEY;
@@ -118,7 +150,7 @@ function classifyModeration(result) {
     return 'ok';
 }
 
-async function requestOpenAI(contents) {
+async function requestOpenAI(contents, validate = false) {
     // The current frontend sends text-only Gemini-shaped prompts. Preserve its
     // response contract while changing only the upstream provider on previews.
     const prompt = contents.flatMap(c => c.parts.map(p => p.text)).join('\n');
@@ -129,7 +161,7 @@ async function requestOpenAI(contents) {
         const response = await fetch('https://api.openai.com/v1/responses', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
-            body: JSON.stringify({ model: 'gpt-6-luna', input: prompt,
+            body: JSON.stringify({ model: OPENAI_MODEL, input: prompt,
                 max_output_tokens: MAX_OPENAI_OUTPUT_TOKENS,
                 reasoning: { effort: 'low' }, store: false,
                 moderation: { model: 'omni-moderation-latest' } }),
@@ -155,22 +187,23 @@ async function requestOpenAI(contents) {
         const texts = Array.isArray(output) ? output.flatMap(item =>
             item?.type === 'message' && Array.isArray(item.content) ?
                 item.content.filter(part => part?.type === 'output_text' && typeof part.text === 'string').map(part => part.text) : []) : [];
+        const measuredUsage = validate ? validationUsage(data?.usage) : {};
         if (data?.status !== 'completed' || !texts.length || !texts.join('').trim()) {
             diagnostic('openai_incomplete');
-            return reply(502, 'INVALID_RESPONSE', messages.response);
+            return reply(502, 'INVALID_RESPONSE', messages.response, measuredUsage);
         }
         const outputText = texts.join('');
         const inputSafety = classifyModeration(data?.moderation?.input);
         const outputSafety = classifyModeration(data?.moderation?.output);
         if (inputSafety === 'unavailable' || outputSafety === 'unavailable')
-            return reply(503, 'SAFETY_UNAVAILABLE', messages.unavailable);
+            return reply(503, 'SAFETY_UNAVAILABLE', messages.unavailable, measuredUsage);
         if (inputSafety === 'support')
-            return reply(422, 'SAFETY_SUPPORT', 'This response needs human support, not automated language grading.');
+            return reply(422, 'SAFETY_SUPPORT', 'This response needs human support, not automated language grading.', measuredUsage);
         if (inputSafety === 'blocked' || outputSafety !== 'ok')
-            return reply(422, 'SAFETY_BLOCKED', 'This content cannot be displayed as language practice.');
+            return reply(422, 'SAFETY_BLOCKED', 'This content cannot be displayed as language practice.', measuredUsage);
         const advice = Boolean(data?.moderation?.input?.categories?.['self-harm']);
         return { statusCode: 200,
-            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-LCorals-Provider': 'openai-luna' },
+            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-LCorals-Provider': 'openai-luna', ...measuredUsage },
             body: JSON.stringify({ candidates: [{ content: { parts: [{ text: outputText }] } }], ...(advice ? { safety_advisory: 'wellbeing' } : {}) }) };
     } catch {
         diagnostic(controller.signal.aborted ? 'openai_timeout' : 'openai_network');

@@ -9,6 +9,9 @@ const LCSecurity = (() => {
     TIMEOUT: 'The AI took too long to respond. Your answer is still on this page. Please try again.',
     INVALID_RESPONSE: 'The AI did not return a complete response. Your answer is still on this page. Please try again.',
     NETWORK: 'The connection was interrupted. Your answer is still on this page. Check your connection and try again.',
+    AGE_REQUIRED: 'Permission has ended. Your answer is still on this page. Ask a parent or guardian to confirm again.',
+    PIN_INVALID: 'That code did not match. Your answer is still on this page.',
+    PIN_RATE_LIMIT: 'Too many code attempts. Your answer is still on this page. Try again in a minute.',
     AGE_RESTRICTED: 'AI practice is not available for your age group. Your answer has not been sent.',
     SAFETY_SUPPORT: 'Practice paused. If this concerns a real person, please speak with a trusted adult or qualified professional. In immediate danger in Ireland, call 112 or 999. LCorals does not send alerts. Your answer was not graded. See Safety and reporting on the homepage.',
     SAFETY_BLOCKED: 'Practice paused because the automated safety check flagged this response. This may be a mistake. Try rephrasing an ordinary exam answer or see Safety and reporting on the homepage. Your answer was not graded.',
@@ -19,12 +22,15 @@ const LCSecurity = (() => {
   const escape = value => String(value ?? '').replace(/[&<>"']/g, character =>
     ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[character]));
 
-  // The server signs a short session after an adult declaration. Identity
-  // is not checked and the browser stores the proof only for the current tab.
-  const AGE_SESSION_KEY = 'lcorals-ai-session-v1';
+  // Adult access stays in the tab. A personal permission uses a server-set
+  // HttpOnly cookie. Shared proof and access never enter browser storage.
+  const AGE_SESSION_KEY = 'lcorals-ai-session-v2';
   const endpoint = '/.netlify/functions/gemini';
   let ageDialogPending = null;
   let session;
+  let sharedPermission;
+  let permissionVersion = 0;
+  let withdrawalBlocked = false;
   function activeSession() {
     try {
       session ??= JSON.parse(sessionStorage.getItem(AGE_SESSION_KEY));
@@ -34,19 +40,21 @@ const LCSecurity = (() => {
   function storeSession(value) {
     session = value;
     try {
-      if (value) sessionStorage.setItem(AGE_SESSION_KEY, JSON.stringify(value));
+      if (value && !value.permissionExpiresAt) sessionStorage.setItem(AGE_SESSION_KEY, JSON.stringify(value));
       else sessionStorage.removeItem(AGE_SESSION_KEY);
     } catch {}
   }
-  async function accessRequest(body) {
+  async function accessRequest(body, signal = AbortSignal.timeout(12000)) {
     const result = await fetch(endpoint, {
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(body),signal:AbortSignal.timeout(12000)
+      body:JSON.stringify(body),signal
     });
-    if (!result.ok) throw error(result.status === 403 ? 'AGE_RESTRICTED' : 'UNAVAILABLE');
-    return result.json();
+    const data = await result.json().catch(()=>null);
+    if (!result.ok) throw error(messages[data?.error?.code] ? data.error.code : 'UNAVAILABLE');
+    if (!data) throw error('UNAVAILABLE');
+    return data;
   }
-  function askAge(policy) {
+  function askAge(policy, sharedCode = null) {
     if (ageDialogPending) return ageDialogPending;
     ageDialogPending = new Promise(resolve => {
       const priorFocus = document.activeElement;
@@ -61,14 +69,17 @@ const LCSecurity = (() => {
       const heading=document.createElement('h2');
       heading.id='lc-age-heading';heading.textContent='Before you practise';heading.style.margin='0 0 8px';
       const desc=document.createElement('p');desc.id='lc-age-explanation';
-      const provider = policy.provider === 'openai' ? 'OpenAI' : 'Google Gemini';
+      const provider = policy?.provider === 'openai' ? 'OpenAI' : 'Google Gemini';
       desc.textContent='LCorals sends practice text to '+provider+' through Netlify for questions and feedback. AI can make mistakes. Keep names and private details out of answers.';
       const actions=document.createElement('div');actions.style.cssText='display:grid;gap:9px';
       const note=document.createElement('p');note.setAttribute('role','status');note.style.cssText='font-size:.92rem;margin:10px 0';
       let finished=false;
+      const onLeave = () => done(null);
+      window.addEventListener('pagehide',onLeave,{once:true});
       function done(choice) {
         if(finished)return;
         finished=true;
+        window.removeEventListener('pagehide',onLeave);
         overlay.remove();
         if(priorFocus?.focus) priorFocus.focus();
         resolve(choice);
@@ -93,37 +104,78 @@ const LCSecurity = (() => {
       function permissionChoice() {
         actions.replaceChildren();
         heading.textContent='For a parent or legal guardian';
-        note.textContent=policy.scope === 'preview'
-          ? 'Test preview. Use invented answers and details only. The practice session lasts 30 minutes.'
-          : 'Permission applies to this tab for 30 minutes. Close the tab to stop the session.';
+        note.textContent=policy.scope === 'preview' ? 'Test preview. Use invented answers only.' : '';
         const info=document.createElement('p');
-        info.textContent='Netlify sends the written or dictated practice text to '+provider+' for feedback and safety checks. '+provider+' may retain data under its API policy. LCorals keeps no practice history in this session and asks for no name, date of birth or ID. Hand the device back after you confirm.';
+        info.textContent='Netlify sends the written or dictated practice text to '+provider+' for feedback and safety checks. '+provider+' may retain data under its API policy. LCorals asks for no name, date of birth or ID.';
         actions.appendChild(info);
+        const deviceLabel=document.createElement('label');
+        deviceLabel.textContent='Where will the learner practise? ';
+        const device=document.createElement('select');
+        for (const [value,text] of [['shared','Shared device, up to 2 hours in this tab'],['personal','Personal device and private browser profile, 30 days']]) {
+          const choice=document.createElement('option');choice.value=value;choice.textContent=text;device.appendChild(choice);
+        }
+        deviceLabel.appendChild(device);actions.appendChild(deviceLabel);
+        const condition=document.createElement('p');
+        const deviceInfo=()=>{
+          condition.textContent=device.value === 'shared'
+            ? 'Use the six-digit code privately before each AI request. End shared practice before handing over this device. Closing or leaving the page clears the permission from it.'
+            : 'Choose this only if the learner alone uses this browser profile. Anyone using the same unlocked profile may use its permission. You can withdraw it on this device.';
+          checkbox.checked=false;submit.disabled=true;
+        };
+        actions.appendChild(condition);
         const label=document.createElement('label');label.style.cssText='display:flex;gap:10px;align-items:start;line-height:1.5';
         const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.style.cssText='margin-top:5px;flex-shrink:0';
         const statement=document.createElement('span');
-        statement.textContent='I am the parent or legal guardian of this 16–17-year-old. I have read this information and give permission to use AI practice on this device for this session.';
+        statement.textContent='I am the parent or legal guardian of this 16–17-year-old. I have read this information and give permission to use AI practice on the selected device for the time shown.';
         label.append(checkbox,statement);actions.appendChild(label);
         const privacy=document.createElement('a');privacy.href='/privacy.html';privacy.target='_blank';privacy.rel='noopener noreferrer';privacy.textContent='Privacy & AI';actions.appendChild(privacy);
         const submit=addButton('Confirm and return to the learner',()=>{
-          if(checkbox.checked)done({age:'16-17',guardian:true,notice:policy.notice});
+          if(checkbox.checked)done({age:'16-17',guardian:true,notice:policy.notice,device:device.value});
         },true);
         submit.disabled=true;
         checkbox.addEventListener('change',()=>{submit.disabled=!checkbox.checked});
+        device.addEventListener('change',deviceInfo);
+        deviceInfo();
         addButton('Back',ageChoices);addButton('Cancel',()=>done(null));
-        checkbox.focus();
+        device.focus();
+      }
+      function pinChoice() {
+        actions.replaceChildren();
+        heading.textContent='Shared device practice';
+        desc.textContent=sharedCode
+          ? 'Your private practice code is ' + sharedCode + '. Memorise it with your parent or guardian and keep it private. It will be hidden when you continue.'
+          : 'Enter your private practice code. It is required before each AI request on this device.';
+        if (sharedCode) {
+          addButton('Hide code and continue',()=>{
+            sharedCode='';
+            pinChoice();
+          },true).focus();
+        } else {
+          const label=document.createElement('label');
+          label.textContent='Six-digit practice code ';
+          const pin=document.createElement('input');
+          pin.type='password';pin.inputMode='numeric';pin.maxLength=6;pin.autocomplete='off';
+          label.appendChild(pin);actions.appendChild(label);
+          const submit=addButton('Unlock this request',()=>{if (/^\d{6}$/.test(pin.value))done(pin.value);},true);
+          submit.disabled=true;
+          pin.addEventListener('input',()=>{submit.disabled=!/^\d{6}$/.test(pin.value);});
+          pin.addEventListener('keydown',event=>{if (event.key==='Enter' && !submit.disabled)submit.click();});
+          pin.focus();
+        }
+        addButton('Cancel',()=>done(null));
       }
       dialog.append(heading,desc,actions,note);overlay.appendChild(dialog);document.body.appendChild(overlay);
       overlay.addEventListener('keydown',event=>{
         if(event.key==='Escape'){event.preventDefault();done(null)}
         if(event.key==='Tab'){
-          const items=[...dialog.querySelectorAll('button:not([disabled]),input:not([disabled]),a[href]')];
+          const items=[...dialog.querySelectorAll('button:not([disabled]),input:not([disabled]),select:not([disabled]),a[href]')];
           if(!items.length)return;
           if(event.shiftKey&&document.activeElement===items[0]){event.preventDefault();items[items.length-1].focus()}
           else if(!event.shiftKey&&document.activeElement===items[items.length-1]){event.preventDefault();items[0].focus()}
         }
       });
-      ageChoices();
+      if (sharedCode !== null) pinChoice();
+      else ageChoices();
     }).finally(()=>{ageDialogPending=null});
     return ageDialogPending;
   }
@@ -147,18 +199,84 @@ const LCSecurity = (() => {
     }
   }
 
+  function showWithdrawControl() {
+    if (!document.body || document.getElementById('lc-withdraw-permission')) return;
+    const section=document.createElement('p');
+    section.id='lc-withdraw-permission';
+    section.style.cssText='text-align:center;padding:12px';
+    const button=document.createElement('button');
+    button.type='button';
+    button.textContent=sharedPermission ? 'End shared practice' : 'Withdraw AI practice permission';
+    const status=document.createElement('span');
+    status.setAttribute('role','status');
+    button.onclick=()=>withdrawPermission(status);
+    section.append(button,status);
+    document.body.appendChild(section);
+  }
+
+  async function withdrawPermission(status) {
+    const grant=sharedPermission?.grant;
+    const version=++permissionVersion;
+    withdrawalBlocked=true;
+    storeSession(null);
+    try {
+      const result=await accessRequest({action:'withdraw',...(grant ? {grant} : {})});
+      if (version === permissionVersion) { sharedPermission=null; withdrawalBlocked=false; }
+      status.textContent=result.withdrawn ? ' Permission withdrawn.' : ' No active permission on this device.';
+    } catch {
+      // Retain the shared proof for a retry, but disable access in this tab.
+      if (sharedPermission) sharedPermission.ended=true;
+      status.textContent=' Permission could not be withdrawn. Try again. On a shared device close this tab.';
+    }
+  }
+
+  if (typeof window !== 'undefined') window.addEventListener('pagehide',()=>{
+    permissionVersion++;
+    if (sharedPermission) { sharedPermission=null; storeSession(null); }
+  });
+
   let sessionPending;
   function confirmSession() {
+    if (withdrawalBlocked) return Promise.reject(error('AGE_REQUIRED'));
     const current = activeSession();
-    if (current) return Promise.resolve(current);
+    if (current && !sharedPermission) return Promise.resolve(current);
     sessionPending ??= (async () => {
-      const policy = await accessRequest({action:'policy'});
-      const decision = await askAge(policy);
-      if (!decision) throw error('AGE_RESTRICTED');
-      const granted = await accessRequest({action:'session',...decision});
-      if (typeof granted?.token !== 'string' || !Number.isFinite(granted.expiresAt)) throw error('UNAVAILABLE');
-      storeSession(granted);
-      return granted;
+      const version=permissionVersion;
+      let renewed;
+      if (!sharedPermission) {
+        try { renewed=await accessRequest({action:'renew'}); }
+        catch (failure) { if (failure.code !== 'AGE_REQUIRED') throw failure; }
+        if (!renewed) {
+          const policy = await accessRequest({action:'policy'});
+          const decision = await askAge(policy);
+          if (!decision || version !== permissionVersion) throw error('AGE_RESTRICTED');
+          renewed=await accessRequest({action:decision.age === 'adult' ? 'session' : 'permission',...decision});
+          if (version !== permissionVersion) throw error('AGE_RESTRICTED');
+          if (renewed.mode === 'shared') {
+            sharedPermission={grant:renewed.grant,expiresAt:renewed.permissionExpiresAt};
+            showWithdrawControl();
+            const pin=await askAge(null,renewed.pin);
+            if (!pin || version !== permissionVersion) throw error('AGE_RESTRICTED');
+            return accessRequest({action:'renew',grant:sharedPermission.grant,pin});
+          }
+        }
+      } else {
+        if (sharedPermission.ended || sharedPermission.expiresAt <= Date.now()) {
+          sharedPermission=null;
+          throw error('AGE_REQUIRED');
+        }
+        const pin=await askAge(null,'');
+        if (!pin || version !== permissionVersion) throw error('AGE_RESTRICTED');
+        try { return await accessRequest({action:'renew',grant:sharedPermission.grant,pin}); }
+        catch (failure) {
+          if (failure.code === 'AGE_REQUIRED') sharedPermission.ended=true;
+          throw failure;
+        }
+      }
+      if (version !== permissionVersion || typeof renewed?.token !== 'string' || !Number.isFinite(renewed.expiresAt)) throw error('UNAVAILABLE');
+      storeSession(renewed);
+      if (renewed.permissionExpiresAt) showWithdrawControl();
+      return renewed;
     })().finally(()=>{sessionPending=null;});
     return sessionPending;
   }
@@ -173,6 +291,7 @@ const LCSecurity = (() => {
         body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }), signal: controller.signal
       });
       let granted = await confirmSession();
+      if (withdrawalBlocked) throw error('AGE_REQUIRED');
       timer = setTimeout(() => controller.abort(), 55000);
       let response = await send(granted);
       if (response.status === 403 && (await response.json().catch(()=>null))?.error?.code === 'AGE_REQUIRED') {
@@ -322,5 +441,5 @@ const LCSecurity = (() => {
     for (const child of template.content.childNodes) copy(child, output);
     return output.innerHTML;
   }
-  return { request, message, escape, object, feedback, feedbackIssue, normalizeSpanishScore, spanishAssessment, roleplay, studyHTML };
+  return { request, withdrawPermission, message, escape, object, feedback, feedbackIssue, normalizeSpanishScore, spanishAssessment, roleplay, studyHTML };
 })();

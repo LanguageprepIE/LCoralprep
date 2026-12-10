@@ -1,5 +1,7 @@
 # LCorals.ie — Work 08 · Cierre de los bloqueos de migración
 
+> El [cierre actualizado de Work 08](openai-migration-closeout-2026-12.md) sustituye las indicaciones de este informe sobre el permiso de 30 minutos, la consulta a OpenAI, la retención, las incidencias y el protocolo de iPad.
+
 **Fecha:** 10 de diciembre de 2026 (Irlanda)  
 **Veredicto:** **CONDITIONAL GO**. El código y las comprobaciones focalizadas permiten pasar a publicación controlada cuando se resuelvan el permiso de 16–17, las responsabilidades y retención, y la prueba física. Se mantiene la PR en borrador.
 

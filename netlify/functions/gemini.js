@@ -1,5 +1,6 @@
 import { admissionStore, admit, configuration, issueSession, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS,
-    publicPolicy, sessionFromHeader } from '../lib/ai-policy.js';
+    authorizePractice, grantFromRequest, issuePermission, permissionActive, permissionCookie, publicPolicy, readPermissionCookie,
+    renewPermission, revokePermission, sessionFromHeader } from '../lib/ai-policy.js';
 
 // Keep the existing Lambda-compatible endpoint and the existing Gemini model.
 const MAX_BODY_BYTES = 1024 * 1024; // Whole prompt, including complete mocks and review context.
@@ -51,14 +52,43 @@ async function handleEvent(event, env, deployContext) {
             body: JSON.stringify(publicPolicy(config))
         };
     }
-    if (body.action === 'session') {
+    if (['session','permission','renew','withdraw'].includes(body.action)) {
         if (!config) return reply(503, 'UNAVAILABLE', messages.unavailable);
-        const session = issueSession(config, body);
-        if (!session) return reply(403, 'AGE_RESTRICTED', 'AI practice is not available for this age group.');
-        return {
-            statusCode: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-            body: JSON.stringify(session)
-        };
+        const origin = header(event.headers,'origin');
+        if (body.action !== 'session' && origin !== event.origin)
+            return reply(403, 'AGE_RESTRICTED', messages.invalid);
+        const respond = (value,cookie) => ({
+            statusCode:200, headers:{'Content-Type':'application/json','Cache-Control':'no-store',
+                ...(cookie ? {'Set-Cookie':cookie} : {})}, body:JSON.stringify(value)
+        });
+        if (body.action === 'session') {
+            const session = issueSession(config,body);
+            return session ? respond(session) : reply(403, 'AGE_RESTRICTED', messages.invalid);
+        }
+        if (body.action === 'permission') {
+            const permission = issuePermission(config,body);
+            return permission ? respond(permission.details,permission.cookie) : reply(403,'AGE_RESTRICTED',messages.invalid);
+        }
+        const withdrawing = body.action === 'withdraw';
+        const proof = body.grant ?? readPermissionCookie(header(event.headers,'cookie'));
+        const grant = grantFromRequest(config,proof,Date.now(),withdrawing);
+        if (grant && (grant.mode === 'shared') !== Boolean(body.grant))
+            return reply(403,'AGE_RESTRICTED',messages.invalid);
+        if (!grant) return withdrawing ? respond({withdrawn:false},permissionCookie()) : reply(403,'AGE_REQUIRED',messages.invalid);
+        try {
+            const store = admissionStore(config.scope);
+            if (withdrawing) {
+                await revokePermission(store,grant);
+                return respond({withdrawn:true},grant.mode === 'personal' ? permissionCookie() : undefined);
+            }
+            const access = await renewPermission(store,config,grant,body.pin);
+            if (!access) return reply(403,'AGE_REQUIRED',messages.invalid);
+            if (typeof access === 'string') return reply(access === 'PIN_RATE_LIMIT' ? 429 : 403,access,messages.invalid);
+            return respond(access);
+        } catch {
+            diagnostic('permission_storage_unavailable');
+            return reply(503,'UNAVAILABLE',messages.unavailable);
+        }
     }
     if (Object.keys(body).length !== 1 || !validContents(body.contents))
         return reply(400, 'INVALID_REQUEST', messages.invalid);
@@ -73,8 +103,11 @@ async function handleEvent(event, env, deployContext) {
         body: JSON.stringify({ error: { code: 'AGE_REQUIRED' }, policy: publicPolicy(config) })
     };
     try {
-        const denied = await admit(admissionStore(config.scope), config, session);
+        const store = admissionStore(config.scope);
+        if (!await authorizePractice(store,session)) return reply(403,'AGE_REQUIRED',messages.invalid);
+        const denied = await admit(store, config, session);
         if (denied) return reply(429, denied, messages.busy);
+        if (!await permissionActive(store,session)) return reply(403,'AGE_REQUIRED',messages.invalid);
     } catch {
         diagnostic('admission_unavailable');
         return reply(503, 'UNAVAILABLE', messages.unavailable);
@@ -219,7 +252,7 @@ export default async function gemini(request, context) {
     const env = Object.fromEntries(['LCORALS_AI_CONFIG', 'LCORALS_AI_SESSION_SECRET', 'OPENAI_API_KEY', 'GEMINI_API_KEY']
         .map(name => [name, globalThis.Netlify?.env?.get(name) ?? process.env[name]]));
     const event = {
-        httpMethod: request.method, headers: Object.fromEntries(request.headers),
+        httpMethod: request.method, origin:new URL(request.url).origin, headers: Object.fromEntries(request.headers),
         body: request.method === 'POST' ? await request.text() : undefined
     };
     const response = await handleEvent(event, env, context.deploy.context);

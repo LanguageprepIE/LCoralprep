@@ -30,18 +30,57 @@ function sharedStore() {
         }
     });
 }
-test('signed session requires active guardian confirmation and expires server-side', async () => {
+test('personal permission lasts 30 days while access expires, renews and can be withdrawn', async () => {
     const policy = await modules;
     const config = deployed(policy,configured());
-    const fine = {age:'16-17', guardian:true, notice:policy.publicPolicy(config).notice};
-    for (const a of [{age:'under-16'}, {age:'16-17'}, {...fine,guardian:false}, {...fine,notice:'old'}, {...fine,name:'fictional'}])
-        assert.equal(grant(policy,config,a),null);
-    const issued = grant(policy,config,fine);
-    assert.equal(policy.sessionFromHeader(config,issued.token).age,'16-17');
-    assert.equal(policy.sessionFromHeader(config,issued.token,issued.expiresAt),null);
-    assert.equal(policy.sessionFromHeader(config,issued.token.slice(0,-1)+(issued.token.endsWith('a')?'b':'a')),null);
-    assert.equal(grant(policy,deployed(policy,configured('openai','production'),'production'),fine),null);
-    assert.equal(grant(policy,deployed(policy,configured('gemini')),fine),null);
+    const now=Date.now();
+    const body={action:'permission',age:'16-17',guardian:true,device:'personal',notice:policy.publicPolicy(config).notice};
+    for (const denied of [{...body,age:'under-16'},{...body,guardian:false},{...body,name:'unused'},{...body,notice:'old'}])
+        assert.equal(policy.issuePermission(config,denied,now),null);
+    assert.equal(policy.issuePermission(deployed(policy,configured('openai','production'),'production'),body,now),null);
+    assert.equal(policy.issuePermission(deployed(policy,configured('gemini')),body,now),null);
+    assert.equal(grant(policy,config,{age:'16-17',guardian:true,notice:body.notice}),null);
+    const issued=policy.issuePermission(config,body,now);
+    assert.match(issued.cookie,/Secure; HttpOnly; SameSite=Strict; Max-Age=2592000/);
+    const proof=policy.readPermissionCookie(issued.cookie);
+    const parent=policy.grantFromRequest(config,proof,now);
+    assert.equal(parent.expiresAt-now,30*86400_000);
+    assert.equal(issued.details.expiresAt-now,600_000);
+    assert.equal(policy.sessionFromHeader(config,issued.details.token,now+600_000),null);
+    assert.equal(policy.grantFromRequest(config,proof,parent.expiresAt),null);
+    const store=sharedStore();
+    const later=await policy.renewPermission(store(),config,parent,null,parent.expiresAt-5000);
+    assert.equal(later.expiresAt,parent.expiresAt);
+    const session=policy.sessionFromHeader(config,later.token,parent.expiresAt-5000);
+    assert.equal(await policy.authorizePractice(store(),session),true);
+    await policy.revokePermission(store(),parent);
+    assert.equal(await policy.authorizePractice(store(),session),false);
+    assert.equal(await policy.renewPermission(store(),config,parent,null,now+600_000),null);
+});
+
+test('shared permission requires a fresh PIN and permits only one use across instances', async () => {
+    const policy=await modules, config=deployed(policy,configured()), now=Date.now();
+    const body={action:'permission',age:'16-17',guardian:true,device:'shared',notice:policy.publicPolicy(config).notice};
+    const issued=policy.issuePermission(config,body,now);
+    assert.equal(issued.cookie,undefined);
+    assert.equal(issued.details.token,undefined);
+    assert.equal(issued.details.permissionExpiresAt-now,7200_000);
+    const proof=issued.details.grant, pin=issued.details.pin;
+    const parent=policy.grantFromRequest(config,proof,now);
+    const store=sharedStore();
+    assert.equal(await policy.renewPermission(store(),config,parent,null,now),null);
+    const incorrect=pin==='000000'?'999999':'000000';
+    assert.equal(await policy.renewPermission(store(),config,parent,incorrect,now),'PIN_INVALID');
+    const renewed=await policy.renewPermission(store(),config,parent,pin,now);
+    assert.equal(renewed.expiresAt-now,120_000);
+    const session=policy.sessionFromHeader(config,renewed.token,now);
+    const outcomes=await Promise.all([policy.authorizePractice(store(),session),policy.authorizePractice(store(),session)]);
+    assert.equal(outcomes.filter(Boolean).length,1);
+    for (let i=0;i<6;i++) assert.equal(await policy.renewPermission(store(),config,parent,incorrect,now),'PIN_INVALID');
+    assert.equal(await policy.renewPermission(store(),config,parent,pin,now),'PIN_RATE_LIMIT');
+    await policy.revokePermission(store(),parent);
+    assert.equal(await policy.renewPermission(store(),config,parent,pin,now+60_000),null);
+    assert.equal(policy.grantFromRequest(config,proof,parent.expiresAt),null);
 });
 test('provider configuration is explicit, independent by scope and invalidates old grants on manual reversal', async () => {
     const policy = await modules;
@@ -79,38 +118,53 @@ test('a global burst cap wins across sessions, and storage failure admits no req
 });
 
 const jsdomPath = process.env.LCORALS_JSDOM_PATH;
-test('guardian dialogue blocks under 16 and only sends practice after confirmation', {skip:!jsdomPath}, async () => {
-    const {JSDOM} = require(jsdomPath);
-    const dom = new JSDOM('<button>Start</button>',{url:'https://example.test',runScripts:'outside-only'});
-    const win = dom.window;
-    const calls = [];
-    win.fetch = async (_url,init)=>{
-        const body = JSON.parse(init.body);
+test('shared browser approval prompts for a code and keeps it out of storage', {skip:!jsdomPath}, async () => {
+    const {JSDOM}=require(jsdomPath);
+    const dom=new JSDOM('<button>Start</button>',{url:'https://example.test',runScripts:'outside-only'});
+    const win=dom.window,calls=[];
+    win.fetch=async (_url,init)=>{
+        const body=JSON.parse(init.body);
         calls.push(body);
-        if (body.action === 'policy') return {ok:true,json:async()=>({provider:'openai',scope:'preview',minorAccess:true,notice:'work08-v1'})};
-        if (body.action === 'session') return {ok:true,json:async()=>({token:'fictional',expiresAt:Date.now()+60000})};
+        if (body.action==='policy') return Response.json({provider:'openai',scope:'preview',minorAccess:true,notice:'work08-v2'});
+        if (body.action==='permission') return Response.json({mode:'shared',grant:'fictional-grant',pin:'123456',permissionExpiresAt:Date.now()+7200000});
+        if (body.action==='renew') return body.grant
+            ? Response.json({token:'fictional',expiresAt:Date.now()+60000})
+            : Response.json({error:{code:'AGE_REQUIRED'}},{status:403});
         assert.equal(init.headers['X-LCorals-Session'],'fictional');
-        return {ok:true,json:async()=>({candidates:[{content:{parts:[{text:'Fictional feedback'}]}}]})};
+        return Response.json({candidates:[{content:{parts:[{text:'Fictional feedback'}]}}]});
     };
     win.eval(fs.readFileSync('security.js','utf8')+'\nwindow.security = LCSecurity;');
+    const tick=()=>new Promise(setImmediate);
+    const button=name=>[...win.document.querySelectorAll('[role=dialog] button')].find(b=>b.textContent===name);
+    const unlock=()=>{
+        const pin=win.document.querySelector('input[type=password]');
+        pin.value='123456';pin.dispatchEvent(new win.Event('input'));
+        button('Unlock this request').click();
+    };
     try {
-        const pending = win.security.request('Fictional learner answer');
-        await new Promise(setImmediate);
-        const byLabel = name=>[...win.document.querySelectorAll('[role=dialog] button')].find(b=>b.textContent===name);
-        byLabel('Under 16').click();
-        assert.equal(calls.length,1);
-        byLabel('16 or 17').click();
-        assert.match(win.document.querySelector('h2').textContent,/parent or legal guardian/);
-        const submit = byLabel('Confirm and return to the learner');
-        assert.ok(submit.disabled);
-        const checkbox = win.document.querySelector('[role=dialog] input');
-        checkbox.click();
-        submit.click();
-        assert.equal(await pending,'Fictional feedback');
-        assert.deepEqual(calls[1],{action:'session',age:'16-17',guardian:true,notice:'work08-v1'});
-        assert.ok(calls[2].contents);
-        assert.equal(await win.security.request('Second fictional answer'),'Fictional feedback');
-        assert.equal(calls.length,4);
+        const first=win.security.request('Fictional answer');
+        await tick();button('Under 16').click();
+        assert.equal(calls.some(call=>call.contents),false);
+        button('16 or 17').click();
+        assert.equal(win.document.querySelector('select').value,'shared');
+        assert.ok(button('Confirm and return to the learner').disabled);
+        win.document.querySelector('input[type=checkbox]').click();
+        button('Confirm and return to the learner').click();
+        await tick();button('Hide code and continue').click();
+        assert.doesNotMatch(win.document.querySelector('[role=dialog]').textContent,/123456/);
+        assert.equal(calls.some(call=>call.contents),false);
+        unlock();
+        assert.equal(await first,'Fictional feedback');
+        assert.equal(win.sessionStorage.length,0);assert.equal(win.localStorage.length,0);
+        const second=win.security.request('Second fictional answer');
+        await tick();assert.ok(win.document.querySelector('input[type=password]'));unlock();
+        await second;
+        win.dispatchEvent(new win.Event('pagehide'));
+        const reload=win.security.request('After leaving the page');
+        await tick();
+        assert.ok(button('Under 16'));
+        button('Cancel').click();
+        await assert.rejects(reload,{code:'AGE_RESTRICTED'});
     } finally {win.close();}
 });
 
@@ -149,9 +203,9 @@ test('deployed handler contract switches providers and closes on a shared budget
         }
         return Response.json({candidates:[{content:{parts:[{text:'Test Gemini'}]}}]});
     };
-    function post(body,token,context='deploy-preview') {
+    function post(body,token,context='deploy-preview',headers={}) {
         return handle(new Request('https://example.test/.netlify/functions/gemini',{
-            method:'POST',headers:{'Content-Type':'application/json',...(token?{'X-LCorals-Session':token}:{})},
+            method:'POST',headers:{'Content-Type':'application/json',...(token?{'X-LCorals-Session':token}:{}),...headers},
             body:JSON.stringify(body)
         }),{deploy:{context}});
     }
@@ -159,6 +213,20 @@ test('deployed handler contract switches providers and closes on a shared budget
     try {
         assert.equal((await post({action:'policy'},null,'production')).status,503);
         assert.equal((await post(answer)).status,403);
+        const permission={action:'permission',age:'16-17',device:'personal',guardian:true,notice:'work08-v2'};
+        assert.equal((await post(permission,null,'deploy-preview',{origin:'https://wrong.fixture.invalid'})).status,403);
+        const origin='https://example.test';
+        const initial=await post(permission,null,'deploy-preview',{origin});
+        assert.equal(initial.status,200);
+        const cookie=initial.headers.get('set-cookie').split(';')[0];
+        const access=(await initial.json()).token;
+        assert.equal((await post({action:'renew'},null,'deploy-preview',{origin,cookie})).status,200);
+        const removal=await post({action:'withdraw'},null,'deploy-preview',{origin,cookie});
+        assert.equal(removal.status,200);
+        assert.match(removal.headers.get('set-cookie'),/Max-Age=0/);
+        assert.equal((await post({action:'renew'},null,'deploy-preview',{origin,cookie})).status,403);
+        assert.equal((await post(answer,access)).status,403);
+
         const adult={action:'session',age:'adult'};
         const luna=(await (await post(adult)).json()).token;
         assert.equal((await post(answer,luna)).headers.get('X-LCorals-Provider'),'openai-luna');

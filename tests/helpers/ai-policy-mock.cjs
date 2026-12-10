@@ -8,7 +8,7 @@ const env = provider => ({
     LCORALS_AI_SESSION_SECRET:'x'.repeat(43)
 });
 const policy = {
-    admissionStore:()=>({}), admit:async()=>null,
+    admissionStore:()=>({}), admit:async()=>null, authorizePractice:async()=>true, permissionActive:async()=>true,
     configuration:environment=>JSON.parse(environment.LCORALS_AI_CONFIG || '{}'),
     issueSession:(_config,body)=>body.age === 'adult' || body.guardian === true ? {token:'synthetic'} : null,
     MAX_INPUT_BYTES:48000, MAX_OUTPUT_TOKENS:3000,

@@ -1,0 +1,71 @@
+# Work 08 · Cierre de autorización, privacidad e incidencias
+
+Este documento actualiza el [informe de Work 08](openai-migration-blockers-2026-12.md) en lo relativo a permiso parental, retención, incidencias y prueba física. La [PR #27](https://github.com/LanguageprepIE/LCoralprep/pull/27) sigue en borrador. El cambio se aplica al Deploy Preview. El acceso de menores en producción sigue pendiente de una decisión expresa y del cierre contractual.
+
+## 1. Permiso parental y credenciales técnicas
+
+| Caso | Permiso del adulto | Credencial para la IA | Al terminar |
+| --- | --- | --- | --- |
+| Dispositivo personal de un alumno de 16–17, con perfil de navegador privado | 30 días desde la confirmación activa. Cookie esencial firmada, HttpOnly, Secure, SameSite Strict y restringida al host. | Token de hasta 10 minutos, emitido por el servidor mientras el permiso siga vigente. Renovarlo no vuelve a empezar los 30 días. | En Privacy & AI o desde la práctica, **Withdraw AI practice permission**. Se registra la revocación en el servidor y se elimina la cookie. |
+| Dispositivo compartido | Hasta dos horas desde la confirmación, en la página actual. Permiso y credenciales compartidas solo en memoria. | PIN aleatorio privado de seis cifras antes de cada solicitud. El token dura hasta dos minutos y solo se puede usar una vez. Los intentos de PIN se limitan en el servidor. | Pulsar **End shared practice** antes de entregar el dispositivo. Cerrar, recargar o salir de la página descarta su permiso local; regresar exige una confirmación nueva. |
+| 18+ | Declaración existente del usuario. | Sesión de hasta 30 minutos, como antes. | Terminar la sesión del navegador. |
+| Menores de 16 | Acceso a IA bloqueado. | No se emite. | — |
+
+La firma acredita el permiso emitido por LCorals. La identidad, la edad y el parentesco siguen siendo declarados. Un perfil personal debe ser de uso exclusivo: el sitio no puede saber quién está sentado ante un perfil desbloqueado. En equipos compartidos el PIN debe guardarse en privado y no debe usarse el modo personal. La protección tampoco abarca un dispositivo comprometido o un PIN entregado deliberadamente a otra persona. La retirada de permisos se aplica a nuevas solicitudes y renovaciones. Una llamada en curso puede acabar. Si falla la retirada, la página avisa y bloquea nuevos intentos en esa página hasta que se confirme la retirada. En caso de pérdida del dispositivo, usar el canal de incidencias: sin cuenta ni identificador de usuario, LCorals no puede localizar un permiso concreto a partir de un nombre o correo. La pausa global es una opción de contención si existe un riesgo significativo.
+
+## 2. Consulta a OpenAI · borrador sin enviar
+
+**Subject: Parental permission for 16–17-year-olds using the OpenAI API through LCorals.ie**
+
+> Hello, I run LCorals.ie, an account-free Irish practice tool for Leaving Certificate oral exams. It uses the OpenAI API for questions and feedback, and excludes under-16s from AI practice. For users aged 16–17, a parent or legal guardian reads an age-appropriate notice and actively confirms permission on the student's device. We do not independently verify identity or parental responsibility, or collect names, contact details or identity documents for this process.
+>
+> On a personal device and private browser profile, permission lasts 30 days. On a shared device, it lasts for up to two hours on the current page and each AI request requires the learner's private one-time-issued practice PIN. Technical access tokens are shorter-lived, renewable only during valid permission, and server-side withdrawal blocks further use. Shared-device access tokens are single-use. Parents can withdraw permission on the device.
+>
+> Does this design satisfy section 3.3(c) of the OpenAI Services Agreement and the Under-18 API guidance for this use? Does OpenAI require a specific maximum permission duration, independent evidence of age or parental responsibility, or proof to be retained and presented later? If this approach is insufficient, what additional proportionate measure or record does OpenAI require?
+
+**Regulado expresamente.** El acuerdo de OpenAI exige permiso parental para usuarios menores. La guía de API exige salvaguardas razonables acordes a la edad, entre ellas avisos, controles de contenido y vías de comunicación de incidencias. La guía indica no tratar datos personales de niños por debajo de 13 años o de la edad de consentimiento digital aplicable sin implementar Zero Data Retention. En Irlanda el umbral del art. 8 del RGPD es de 16 años cuando se usa el consentimiento en un servicio de la sociedad de la información ofrecido directamente al menor. Si el tratamiento se basa en consentimiento, el art. 7 exige poder demostrarlo y permitir retirarlo. La confirmación parental contractual y la elección de base jurídica del tratamiento son obligaciones distintas.
+
+**Incertidumbre.** Las fuentes revisadas no fijan un máximo general de 30 minutos, dos horas o 30 días para el permiso parental de una aplicación cliente. Tampoco aprueban expresamente la declaración del adulto en el mismo dispositivo, sin comprobación de identidad ni parentesco ni registro nominal independiente. Hay que confirmar suficiencia, prueba y duración antes de habilitar el acceso de 16–17 en producción.
+
+[OpenAI Services Agreement](https://openai.com/policies/services-agreement/) · [Under-18 API guidance](https://developers.openai.com/api/docs/guides/safety-checks/under-18-api-guidance) · [RGPD](https://eur-lex.europa.eu/eli/reg/2016/679) · [Ley irlandesa, s. 31](https://www.irishstatutebook.ie/eli/2018/act/7/section/31/enacted/en/html).
+
+## 3. Retención · verificado y pendiente
+
+| Área | Qué se procesa y conserva | Estado |
+| --- | --- | --- |
+| Práctica | LCorals y Netlify procesan respuesta escrita o transcrita, tema, lengua, nivel y contexto requerido. El dictado lo realiza el dispositivo; la implementación de LCorals envía texto, sin audio, cuentas ni una base de datos de historial de práctica. El hosting puede tratar metadatos de red o seguridad. | Flujo y almacenamiento de aplicación verificados en código. Confirmar en Netlify los logs efectivos, acceso, plazo y región. |
+| Autorización | Edad declarada por tramo, modo de dispositivo, expiración y credenciales firmadas. El PIN de equipo compartido se genera al autorizar y se usa para el desbloqueo; no figura en Blobs ni en OpenAI. Las marcas técnicas de revocación, uso o límites se guardan bajo referencias aleatorias o intervalos de tiempo. No llevan nombres, textos de práctica, PIN ni IP. | Verificado en código. Operación propuesta: purgar semanalmente `rate/`, `unlock/`, `used/` y `session/` caducados, dando al último intervalo de sesión un margen mínimo de 30 minutos. Conservar `revoked/` hasta la expiración del permiso y purgar semanalmente las marcas ya caducadas. No purgar `budget/` para reiniciar un presupuesto activo. |
+| OpenAI | Recibe el prompt textual con la instrucción, el contexto y el texto de práctica necesario. Procesa el resultado y las clasificaciones de seguridad. El proyecto y credencial de servicio identifican a la aplicación ante OpenAI. El código no reenvía cookies, permisos, PIN ni IP del navegador. El texto libre puede contener datos identificativos si el usuario los escribe. | Verificado en código. No hay acceso a la configuración privada de la cuenta o al registro de retención efectivo. |
+| `store:false` | La petición de Responses desactiva el guardado de estado de esa respuesta para reutilización mediante la API. Los registros estándar de supervisión de abuso pueden incluir prompts, respuestas y metadatos derivados, normalmente hasta 30 días, con excepciones legales o de seguridad. La plataforma API no usa datos para entrenamiento por defecto salvo adhesión expresa a programas de compartición. | Configuración de la petición verificada y valores por defecto comprobados en documentación. No se ha comprobado la configuración de la organización o del proyecto. |
+| Formspree y GoatCounter | El formulario recibe el contenido que el usuario decide enviar y el servicio de hosting y el buzón pueden mantener copias. La analítica de la portada puede tratar metadatos de visitas. El dictado del sistema puede estar sujeto a su propio proveedor y sus opciones. | Formularios y etiquetas comprobados en el repositorio. Verificar plazos efectivos, borrado, derechos de acceso y contratos/proveedores. |
+
+**En la cuenta de OpenAI.** Confirmar organización y proyecto de la clave de producción, adhesión a compartición de entradas, salidas o feedback, controles aplicados y elegibilidad para Zero Data Retention o Modified Abuse Monitoring, compatibilidad de Responses y la moderación usada, región de procesamiento disponible para el modelo contratado y su configuración efectiva, acuerdo de tratamiento y transferencias. Revisar qué permisos tienen usuarios y claves, y las funciones que puedan retener estado. No afirmar que se disfruta de retención cero sin comprobar aprobación, activación y alcance. [Data controls de OpenAI](https://developers.openai.com/api/docs/guides/your-data)
+
+**En el aviso de privacidad.** Identidad y contacto del responsable, finalidades y bases jurídicas, edades y permiso, categorías y destinatarios (incluidos Netlify, proveedor de IA, Formspree y GoatCounter donde se usen), transferencias y garantías, plazos o criterios de conservación, controles de retirada, derechos y contacto de la DPC. Explicar que la retroalimentación es automatizada y orientativa, qué se envía, qué no debe escribirse, y cómo reportar un problema. El texto actualizado de la vista previa explica la distinción entre permiso, credencial y revocación. Los datos reales del responsable, plazos, bases jurídicas y transferencias deben confirmarse antes de publicar el aviso definitivo.
+
+## 4. Procedimiento de incidencias con Formspree
+
+**Responsable propuesto:** David y una persona suplente designada por él. Revisar el buzón al menos cada día laborable. No es un canal de emergencia ni un servicio que monitorice conversaciones. El formulario actual de [Safety and reporting](https://deploy-preview-27--lcorals.netlify.app/safety.html) seguirá siendo la vía de aviso.
+
+| Paso | Actuación |
+| --- | --- |
+| Recibir | Solicitar solo modo, idioma, hora aproximada y descripción breve. Pedir ejemplos inventados, sin nombres ni transcripciones. Dar acuse cuando exista un canal legítimo de respuesta. |
+| Clasificar | Problema técnico: reproducir en preview con datos sintéticos. Contenido preocupante: valorar gravedad y revisar filtros o instrucciones sin reenviar textos del alumno. Riesgo real e inmediato: usar el canal de emergencia o de protección correspondiente; el formulario no lo sustituye. Posible exposición o acceso indebido: clasificar como incidente de seguridad y valorar si afecta a datos personales. |
+| Contener | Registrar cuándo se conoció y qué alcance tiene. Pausar IA si procede mediante el selector de entorno, revocar claves si están expuestas y contactar al proveedor pertinente por su canal de soporte. Conservar evidencias mínimas bajo acceso restringido. Llevar el incidente fuera de GitHub público. |
+| Notificar | Evaluar si la brecha supone un riesgo para las personas. En ese caso corresponde avisar a la autoridad competente sin dilación indebida y, cuando sea posible, dentro de 72 horas desde que se tuvo constancia. Si es probable un alto riesgo, informar a las personas afectadas sin dilación indebida, con las excepciones del RGPD. Registrar la decisión aunque no corresponda notificar. |
+| Cerrar y borrar | Registrar categoría, decisión, medida y fecha de cierre. Propuesta para informes ordinarios: borrar el ejemplar de Formspree y del buzón a los 30 días del cierre. Aplicar un plazo separado y justificado a los registros de brechas, obligaciones legales y reclamaciones. Revisar filtros, responsables y tiempos antes de reactivar un flujo pausado. |
+
+[Data Protection Commission: brechas de seguridad](https://dataprotection.ie/en/faqs/responsibilities-data-controllers/what-do-i-do-if-there-security-breach)
+
+## 5. Prueba física en iPad · 6–8 minutos
+
+Abrir [español en la vista previa](https://deploy-preview-27--lcorals.netlify.app/es/) en Safari desde una red que admita Netlify. Usar información y respuestas inventadas.
+
+| Paso | Qué hacer | Resultado esperado |
+| --- | --- | --- |
+| 1. Equipo compartido | En una pestaña nueva, seleccionar Pasatiempos, escribir una prueba y pulsar **Corregir Respuesta**. Elegir **Under 16** y comprobar el bloqueo. Volver, elegir **16 or 17**, dejar **Shared device**, marcar la confirmación como simulación y ocultar el PIN después de memorizarlo. | No hay inferencia antes de autorizar. Se muestran las dos horas. Un PIN incorrecto conserva el texto y no muestra feedback. El PIN correcto permite una solicitud. |
+| 2. Audio y dictado | Seleccionar otro tema si la primera respuesta ya está corregida. Pulsar **Escuchar Pregunta**, dictar «En mi tiempo libre juego al fútbol» con el teclado y pulsar **Escuchar mi respuesta**. | Se oye la pregunta, el teclado produce texto editable y Safari lee la respuesta. |
+| 3. Entrega y permiso personal | Pulsar **End shared practice**. Recargar y volver a evaluar. Elegir **Personal device** solo como simulación en un perfil personal y confirmar. Probar otra pestaña del mismo perfil y luego pulsar **Withdraw permission on this device** desde Privacy & AI. | El alumno siguiente no hereda el permiso compartido. El personal se reutiliza en el mismo perfil. Tras la retirada, la siguiente petición vuelve a pedir permiso, incluso si otra pestaña conservaba un token técnico. |
+| 4. Study, Mock y fallo de red | Para esta parte se puede entrar como adulto sintético. Probar una pregunta de Study Mode y la primera pregunta de un Mock Exam. Antes de evaluar otra respuesta, cortar y restablecer la conexión. | Study muestra explicación, el simulacro avanza de **1 of 6** a **2 of 6** tras evaluar y el fallo conserva la respuesta para reintentar. |
+
+**Prueba física pendiente.** La fase local valida los contratos y el comportamiento de interfaz mediante simulación. No se adjudica una prueba de micrófono, dictado o audio de Safari físico hasta que se complete este protocolo.

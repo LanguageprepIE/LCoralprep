@@ -527,8 +527,9 @@ Previous conversation: ${JSON.stringify(mockEvaluations)}`);
       const text = reply.question.trim();
       if (text && text.length <= 350 && !mockEvaluations.some(x => x.question === text) && text !== question.text) nextFollowUp = { text, section: question.section };
     } catch (error) {
-      // Keep the exam usable when the adaptive service is unavailable.
-      console.warn('Follow-up unavailable; moving to next topic.', error);
+      // Respect the safety or age decision before saving the answer or advancing.
+      if (['AGE_RESTRICTED', 'SAFETY_SUPPORT', 'SAFETY_BLOCKED', 'SAFETY_UNAVAILABLE'].includes(error?.code)) throw error;
+      console.warn('Follow-up unavailable; moving to next topic.');
     }
   }
   mockEvaluations.push({ question: question.text, answer, section: question.section });

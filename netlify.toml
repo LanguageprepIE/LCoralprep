@@ -1,0 +1,5 @@
+[context.deploy-preview]
+  command = "node netlify/lib/build-preview.js"
+
+[context.deploy-preview.environment]
+  LCORALS_PREVIEW_CONFIG = '{"provider":"openai","scope":"preview","budgetMicros":945000,"minuteRequests":18,"minorAccess":"synthetic"}'

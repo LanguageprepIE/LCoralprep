@@ -3,16 +3,17 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const {handler,env,policy} = require('./helpers/ai-policy-mock.cjs');
 const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
-const valid = text => ({ httpMethod:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({contents:[{parts:[{text}]}]}) });
+const valid = text => ({ httpMethod:'POST', headers:{'content-type':'application/json','x-lcorals-session':'synthetic'}, body:JSON.stringify({contents:[{parts:[{text}]}]}) });
 function backend(fetch, key = 'test-only-dummy-key') {
   let timer, calls = 0, cleared = 0;
   const logs = [];
-  const context = vm.createContext({ Buffer, AbortController, process:{env:{GEMINI_API_KEY:key}},
+  const context = vm.createContext({ Buffer, AbortController, ...policy, process:{env:{...env('gemini'),GEMINI_API_KEY:key}},
     console:{warn:(line)=>logs.push(line)},
     fetch:async (...args) => { calls++; return fetch(...args); },
     setTimeout:callback => { timer=callback; return 1; }, clearTimeout:()=>cleared++ });
-  vm.runInContext(read('netlify/functions/gemini.js').replace('export const handler', 'const handler')+'\nglobalThis.handler=handler;', context);
+  vm.runInContext(handler+'\nglobalThis.handler=handler;', context);
   return { run:context.handler, timeout:()=>timer(), calls:()=>calls, cleared:()=>cleared, logs:()=>logs };
 }
 const generated = (text='Synthetic reply\nSecond line', extra={}) => ({ candidates:[{content:{parts:[{text}]},...extra}] });
@@ -34,11 +35,10 @@ test('server rejects malformed/oversized/unsupported requests without calling Ge
 });
 
 test('server accepts a long HL/mock prompt verbatim with the unchanged model and payload', async () => {
-  const long='Higher Level mock\n'+('Respuesta extensa en español.\n'.repeat(12000));
+  const long='Higher Level mock\n'+('Respuesta extensa en español.\n'.repeat(950));
   const b=backend((url,options)=>{
     assert.match(url,/models\/gemini-3\.5-flash-lite:generateContent\?key=/);
-    assert.deepEqual(JSON.parse(options.body),JSON.parse(valid(long).body));
-    assert.deepEqual(Object.keys(JSON.parse(options.body)),['contents']);
+    assert.deepEqual(JSON.parse(options.body),{...JSON.parse(valid(long).body),generationConfig:{maxOutputTokens:3000}});
     return upstream(generated());
   });
   const result=await b.run(valid(long));assert.equal(result.statusCode,200);assert.equal(b.calls(),1);
@@ -94,13 +94,13 @@ test('conversation diagnostic stages are distinct and log no response content', 
 
 test('server aborts a stalled request once; no automatic retry or trace exposure', async () => {
   const b=backend((url,options)=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(Error('private timeout detail')))));
-  const pending=b.run(valid('answer'));b.timeout();const result=await pending;
+  const pending=b.run(valid('answer'));await new Promise(setImmediate);b.timeout();const result=await pending;
   assert.equal(result.statusCode,504);assert.equal(b.calls(),1);assert.equal(b.cleared(),1);assert.doesNotMatch(result.body,/private/);
 });
 
 function client(fetch) {
   let timer, calls=0;
-  const context=vm.createContext({AbortController,fetch:async(...args)=>{calls++;return fetch(...args);},
+  const context=vm.createContext({AbortController,sessionStorage:{getItem:()=>JSON.stringify({token:'synthetic',expiresAt:Date.now()+10000})},fetch:async(...args)=>{calls++;return fetch(...args);},
     setTimeout:callback=>{timer=callback;return 1;},clearTimeout(){} });
   vm.runInContext(read('security.js')+'\nglobalThis.api=LCSecurity;',context);
   return {api:context.api,timeout:()=>timer(),calls:()=>calls};

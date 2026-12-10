@@ -2,9 +2,9 @@ const test=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
-const code=fs.readFileSync('netlify/functions/gemini.js','utf8');
+const {handler,env:policyEnv,policy}=require('./helpers/ai-policy-mock.cjs');
 const event=(text,headers={})=>({
- httpMethod:'POST',headers:{'content-type':'application/json',host:'deploy-preview-27--lcorals.netlify.app','x-lcorals-age-band':'18-plus',...headers},
+ httpMethod:'POST',headers:{'content-type':'application/json',host:'deploy-preview-27--lcorals.netlify.app','x-lcorals-session':'synthetic',...headers},
  body:JSON.stringify({contents:[{parts:[{text}]}]})
 });
 const mod=(categories={})=>({type:'moderation_result',flagged:Object.values(categories).some(Boolean),categories});
@@ -14,9 +14,9 @@ const success=(text='Bien.',input=mod(),output=mod())=>({ok:true,status:200,json
 })});
 function setup(fetcher,env={OPENAI_API_KEY:'synthetic-openai',GEMINI_API_KEY:'synthetic-gemini'},startTimer=()=>1){
  const calls=[];
- const ctx=vm.createContext({Buffer,AbortController,process:{env},console:{warn(){}},
+ const ctx=vm.createContext({Buffer,AbortController,...policy,process:{env:{...policyEnv('openai'),...env}},console:{warn(){}},
  fetch:async(...args)=>{calls.push(args);return fetcher(...args)},setTimeout:startTimer,clearTimeout});
- vm.runInContext(code.replace('export const handler','const handler')+'\nglobalThis.run=handler;',ctx);
+ vm.runInContext(handler+'\nglobalThis.run=handler;',ctx);
  return {run:ctx.run,calls};
 }
 test('Preview requests Luna, inline moderation and store:false, preserving frontend response shape',async()=>{
@@ -33,34 +33,10 @@ test('Preview requests Luna, inline moderation and store:false, preserving front
  assert.equal(payload.max_output_tokens,3000);
  assert.equal(payload.moderation.model,'omni-moderation-latest');
 });
-test('Preview requires a declared age group and permission for 16–17s',async()=>{
- const b=setup(()=>{throw Error('must not call')});
- for(const age of [undefined,'under-16','16-17','16-17-parent-declared']){
-   const h={...event('Hello').headers};
-   if(age===undefined)delete h['x-lcorals-age-band'];
-   else h['x-lcorals-age-band']=age;
-   const r=await b.run({...event('Hello'),headers:h});
-   assert.equal(r.statusCode,403);
-   assert.equal(JSON.parse(r.body).error.code,'AGE_RESTRICTED');
- }
- assert.equal(b.calls.length,0);
-});
-test('A 16–17 parental-permission attestation is accepted in preview without a new account',async()=>{
- const b=setup(()=>success('Practice feedback'));
- const r=await b.run(event('Short oral answer',{'x-lcorals-age-band':'16-17-permission-declared'}));
- assert.equal(r.statusCode,200);
- assert.equal(b.calls.length,1);
-});
 test('Missing OpenAI key fails closed without Gemini fallback',async()=>{
  const b=setup(()=>{throw Error('must not call')},{GEMINI_API_KEY:'fake'});
  assert.equal((await b.run(event('Hello'))).statusCode,503);
  assert.equal(b.calls.length,0);
-});
-test('Production hostname still uses Gemini',async()=>{
- const b=setup(()=>({ok:true,status:200,json:async()=>({candidates:[{content:{parts:[{text:'Hola'}]}}]})}));
- const r=await b.run(event('Hello',{host:'lcorals.ie'}));
- assert.equal(r.statusCode,200);
- assert.match(b.calls[0][0],/generativelanguage\.googleapis\.com/);
 });
 test('Missing or failed inline moderation never releases content',async()=>{
  for(const bad of [null,{type:'error',message:'unavailable'}]){
@@ -101,16 +77,6 @@ test('Bounded prompts and incomplete model outputs are rejected',async()=>{
  assert.equal(b.calls.length,0);
  const incomplete=setup(()=>({ok:true,status:200,json:async()=>({status:'incomplete',output:[],moderation:{input:mod(),output:mod()}})}));
  assert.equal((await incomplete.run(event('OK'))).statusCode,502);
-});
-test('Adult and parent-permitted teen age declarations are session-scoped',()=>{
- const ui=fs.readFileSync('security.js','utf8');
- assert.ok(ui.includes('lcorals-preview-age-v2'));
- assert.ok(ui.includes('sessionStorage.getItem(AGE_SESSION_KEY)'));
- assert.ok(ui.includes('sessionStorage.setItem(AGE_SESSION_KEY,choice)'));
- assert.ok(ui.includes('I am 16 or 17 and I have permission'));
- assert.ok(ui.includes('16-17-permission-declared'));
- assert.ok(ui.includes("if(checkbox.checked)done('16-17-permission-declared')"));
- assert.ok(!ui.includes('localStorage'));
 });
 test('Optional support is not appended to examiner text or score',()=>{
  const ui=fs.readFileSync('security.js','utf8');

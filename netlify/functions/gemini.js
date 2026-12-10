@@ -1,15 +1,9 @@
+import { admissionStore, admit, configuration, issueSession, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS,
+    publicPolicy, sessionFromHeader } from '../lib/ai-policy.js';
+
 // Keep the existing Lambda-compatible endpoint and the existing Gemini model.
 const MAX_BODY_BYTES = 1024 * 1024; // Whole prompt, including complete mocks and review context.
 const UPSTREAM_TIMEOUT_MS = 45000;
-// Netlify's CONTEXT is documented as a *build* variable, not a reliable
-// function-runtime switch. Require BOTH the preview-scoped secret and a
-// preview deployment hostname. Never switch the custom production domain.
-const previewHost = (headers = {}) => {
-    const host = Object.entries(headers).find(([key]) => key.toLowerCase() === 'host')?.[1] || '';
-    return /^(?:deploy-preview-[0-9]+|[a-f0-9]{24})--lcorals\.netlify\.app$/i.test(host);
-};
-const MAX_OPENAI_PROMPT_CHARS = 180000;
-const MAX_OPENAI_OUTPUT_TOKENS = 3000;
 // Operational diagnostics only: never log prompts, replies, provider bodies or keys.
 const diagnostic = (reason) => console.warn(`[lcorals:gemini] ${reason}`);
 const messages = {
@@ -27,15 +21,18 @@ const reply = (statusCode, code, message, extraHeaders = {}) => ({
 });
 
 function validContents(contents) {
-    return Array.isArray(contents) && contents.length > 0 && contents.length <= 64 && contents.every(content =>
-        content && typeof content === 'object' && !Array.isArray(content) &&
-        Object.keys(content).every(key => key === 'role' || key === 'parts') &&
-        (content.role === undefined || content.role === 'user' || content.role === 'model') &&
-        Array.isArray(content.parts) && content.parts.length > 0 && content.parts.length <= 64 &&
-        content.parts.every(part => part && typeof part === 'object' && !Array.isArray(part) &&
-            Object.keys(part).length === 1 && typeof part.text === 'string' && part.text.trim().length > 0)
-    );
+    if (!Array.isArray(contents) || contents.length !== 1) return false;
+    const entry = contents[0];
+    if (!entry || Array.isArray(entry) || typeof entry !== 'object' ||
+        Object.keys(entry).some(key => key !== 'role' && key !== 'parts') ||
+        (entry.role !== undefined && entry.role !== 'user') ||
+        !Array.isArray(entry.parts) || entry.parts.length !== 1) return false;
+    const part = entry.parts[0];
+    return part && typeof part === 'object' && Object.keys(part).length === 1 &&
+        typeof part.text === 'string' && Boolean(part.text.trim());
 }
+
+const header = (headers, name) => Object.entries(headers || {}).find(([key]) => key.toLowerCase() === name)?.[1];
 
 export const handler = async (event) => {
     if (event.httpMethod !== 'POST') return reply(405, 'METHOD', messages.invalid, { Allow: 'POST' });
@@ -45,27 +42,54 @@ export const handler = async (event) => {
     if (Buffer.byteLength(event.body, 'utf8') > MAX_BODY_BYTES) return reply(413, 'REQUEST_TOO_LARGE', messages.large);
     let body;
     try { body = JSON.parse(event.body); } catch { return reply(400, 'INVALID_REQUEST', messages.invalid); }
-    if (!body || typeof body !== 'object' || Array.isArray(body) ||
-        Object.keys(body).length !== 1 || !validContents(body.contents)) return reply(400, 'INVALID_REQUEST', messages.invalid);
-
-    if (previewHost(event.headers)) {
-        // Preview phase: block AI requests without an explicit 18+ self-declaration.
-        // A client header is NOT verified age assurance; this is only a first safeguard.
-        const ageBand = Object.entries(event.headers || {}).find(([key]) => key.toLowerCase() === 'x-lcorals-age-band')?.[1];
-        if (ageBand !== '18-plus' && ageBand !== '16-17-permission-declared') return reply(403, 'AGE_RESTRICTED', 'Please confirm your age group and, if aged 16–17, parental permission before using AI practice.');
-        if (!process.env.OPENAI_API_KEY) return reply(503, 'OPENAI_KEY_MISSING', messages.unavailable);
-        return requestOpenAI(body.contents);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return reply(400, 'INVALID_REQUEST', messages.invalid);
+    const config = configuration(process.env);
+    if (body.action === 'policy' && Object.keys(body).length === 1) {
+        if (!config) return reply(503, 'UNAVAILABLE', messages.unavailable);
+        return {
+            statusCode: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+            body: JSON.stringify(publicPolicy(config))
+        };
     }
-
-    const apiKey = process.env.GEMINI_API_KEY;
+    if (body.action === 'session') {
+        if (!config) return reply(503, 'UNAVAILABLE', messages.unavailable);
+        const session = issueSession(config, body);
+        if (!session) return reply(403, 'AGE_RESTRICTED', 'AI practice is not available for this age group.');
+        return {
+            statusCode: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+            body: JSON.stringify(session)
+        };
+    }
+    if (Object.keys(body).length !== 1 || !validContents(body.contents))
+        return reply(400, 'INVALID_REQUEST', messages.invalid);
+    const prompt = body.contents[0].parts[0].text;
+    if (Buffer.byteLength(prompt, 'utf8') > MAX_INPUT_BYTES) return reply(413, 'REQUEST_TOO_LARGE', messages.large);
+    if (!config) return reply(503, 'UNAVAILABLE', messages.unavailable);
+    const apiKey = process.env[config.provider === 'openai' ? 'OPENAI_API_KEY' : 'GEMINI_API_KEY'];
     if (!apiKey) return reply(503, 'UNAVAILABLE', messages.unavailable);
+    const session = sessionFromHeader(config, header(event.headers, 'x-lcorals-session'));
+    if (!session) return {
+        ...reply(403, 'AGE_REQUIRED', 'Please confirm access before sending an answer.'),
+        body: JSON.stringify({ error: { code: 'AGE_REQUIRED' }, policy: publicPolicy(config) })
+    };
+    try {
+        const denied = await admit(admissionStore(event, config.scope), config, session);
+        if (denied) return reply(429, denied, messages.busy);
+    } catch {
+        diagnostic('admission_unavailable');
+        return reply(503, 'UNAVAILABLE', messages.unavailable);
+    }
+    return config.provider === 'openai' ? requestOpenAI(prompt, apiKey) : requestGemini(body.contents, apiKey);
+};
+
+async function requestGemini(contents, apiKey) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
     try {
         const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ contents: body.contents }),
+            body: JSON.stringify({ contents, generationConfig: { maxOutputTokens: MAX_OUTPUT_TOKENS } }),
             signal: controller.signal
         });
         // Never relay provider errors, billing details, URLs or stack traces.
@@ -96,7 +120,7 @@ export const handler = async (event) => {
         }
         return {
             statusCode: 200,
-            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-LCorals-Provider': 'gemini' },
             // Keep the caller contract; concatenate text parts without changing their text.
             body: JSON.stringify({ candidates: [{ content: { parts: [{ text: parts.map(part => part.text).join('') }] } }] })
         };
@@ -106,7 +130,7 @@ export const handler = async (event) => {
     } finally {
         clearTimeout(timer);
     }
-};
+}
 
 // Inline moderation is returned by Responses with no extra API call.
 function classifyModeration(result) {
@@ -119,20 +143,16 @@ function classifyModeration(result) {
     return 'ok';
 }
 
-async function requestOpenAI(contents) {
-    // The current frontend sends text-only Gemini-shaped prompts. Preserve its
-    // response contract while changing only the upstream provider on previews.
-    const prompt = contents.flatMap(c => c.parts.map(p => p.text)).join('\n');
-    if (prompt.length > MAX_OPENAI_PROMPT_CHARS) return reply(413, 'REQUEST_TOO_LARGE', messages.large);
+async function requestOpenAI(prompt, apiKey) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
     try {
         const response = await fetch('https://api.openai.com/v1/responses', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
             body: JSON.stringify({ model: 'gpt-6-luna', input: prompt,
-                max_output_tokens: MAX_OPENAI_OUTPUT_TOKENS,
-                reasoning: { effort: 'low' }, store: false,
+                max_output_tokens: MAX_OUTPUT_TOKENS,
+                reasoning: { effort: 'low' }, service_tier: 'default', store: false,
                 moderation: { model: 'omni-moderation-latest' } }),
             signal: controller.signal
         });

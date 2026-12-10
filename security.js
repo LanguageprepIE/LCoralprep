@@ -9,7 +9,7 @@ const LCSecurity = (() => {
     TIMEOUT: 'The AI took too long to respond. Your answer is still on this page. Please try again.',
     INVALID_RESPONSE: 'The AI did not return a complete response. Your answer is still on this page. Please try again.',
     NETWORK: 'The connection was interrupted. Your answer is still on this page. Check your connection and try again.',
-    AGE_RESTRICTED: 'AI practice is not available for your age group in this preview. Your answer has not been sent.',
+    AGE_RESTRICTED: 'AI practice is not available for your age group. Your answer has not been sent.',
     SAFETY_SUPPORT: 'Practice paused. If this concerns a real person, please speak with a trusted adult or qualified professional. In immediate danger in Ireland, call 112 or 999. LCorals does not send alerts. Your answer was not graded. See Safety and reporting on the homepage.',
     SAFETY_BLOCKED: 'Practice paused because the automated safety check flagged this response. This may be a mistake. Try rephrasing an ordinary exam answer or see Safety and reporting on the homepage. Your answer was not graded.',
     SAFETY_UNAVAILABLE: 'AI safety checks are temporarily unavailable. Your answer was not graded. Please try again later.'
@@ -19,25 +19,34 @@ const LCSecurity = (() => {
   const escape = value => String(value ?? '').replace(/[&<>"']/g, character =>
     ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[character]));
 
-  // Preview-only age self-declaration. Not identity/guardian verification.
-  // One confirmation per tab session across pages, languages and levels.
-  const AGE_SESSION_KEY = 'lcorals-preview-age-v2';
-  let selectedAge = null;
+  // The server signs a short session after an adult declaration. Identity
+  // is not checked and the browser stores the proof only for the current tab.
+  const AGE_SESSION_KEY = 'lcorals-ai-session-v1';
+  const endpoint = '/.netlify/functions/gemini';
   let ageDialogPending = null;
-  function previewOnly() {
-    if (typeof location === 'undefined') return false;
-    return /^(?:deploy-preview-[0-9]+|[a-f0-9]{24})--lcorals\.netlify\.app$/i.test(location.hostname);
-  }
-  async function confirmAgeForPreview() {
-    if (!previewOnly()) return null;
-    if (selectedAge) return selectedAge;
+  let session;
+  function activeSession() {
     try {
-      const stored = sessionStorage.getItem(AGE_SESSION_KEY);
-      if (stored === '18-plus' || stored === '16-17-permission-declared') {
-        selectedAge = stored;
-        return stored;
-      }
+      session ??= JSON.parse(sessionStorage.getItem(AGE_SESSION_KEY));
     } catch {}
+    return session?.expiresAt > Date.now() && typeof session?.token === 'string' ? session : null;
+  }
+  function storeSession(value) {
+    session = value;
+    try {
+      if (value) sessionStorage.setItem(AGE_SESSION_KEY, JSON.stringify(value));
+      else sessionStorage.removeItem(AGE_SESSION_KEY);
+    } catch {}
+  }
+  async function accessRequest(body) {
+    const result = await fetch(endpoint, {
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body),signal:AbortSignal.timeout(12000)
+    });
+    if (!result.ok) throw error(result.status === 403 ? 'AGE_RESTRICTED' : 'UNAVAILABLE');
+    return result.json();
+  }
+  function askAge(policy) {
     if (ageDialogPending) return ageDialogPending;
     ageDialogPending = new Promise(resolve => {
       const priorFocus = document.activeElement;
@@ -52,17 +61,14 @@ const LCSecurity = (() => {
       const heading=document.createElement('h2');
       heading.id='lc-age-heading';heading.textContent='Before you practise';heading.style.margin='0 0 8px';
       const desc=document.createElement('p');desc.id='lc-age-explanation';
-      desc.textContent='LCorals uses AI to help you practise for your oral exams. Please choose your age group. No account or date of birth is needed.';
+      const provider = policy.provider === 'openai' ? 'OpenAI' : 'Google Gemini';
+      desc.textContent='LCorals sends practice text to '+provider+' through Netlify for questions and feedback. AI can make mistakes. Keep names and private details out of answers.';
       const actions=document.createElement('div');actions.style.cssText='display:grid;gap:9px';
       const note=document.createElement('p');note.setAttribute('role','status');note.style.cssText='font-size:.92rem;margin:10px 0';
       let finished=false;
       function done(choice) {
         if(finished)return;
         finished=true;
-        if(choice) {
-          selectedAge=choice;
-          try { sessionStorage.setItem(AGE_SESSION_KEY,choice); } catch {}
-        }
         overlay.remove();
         if(priorFocus?.focus) priorFocus.focus();
         resolve(choice);
@@ -74,22 +80,34 @@ const LCSecurity = (() => {
       }
       function ageChoices() {
         actions.replaceChildren();note.textContent='';
-        const first=addButton('18 or over',()=>done('18-plus'),true);
-        addButton('16 or 17',permissionChoice);
-        addButton('Under 16',()=>{note.textContent='AI practice is not available for under-16s in this preview.'});
+        heading.textContent='Before you practise';
+        const first=addButton('18 or over',()=>done({age:'adult'}),true);
+        addButton('16 or 17',()=>{
+          if (policy.minorAccess) permissionChoice();
+          else note.textContent='AI practice for ages 16–17 is not available in this configuration.';
+        });
+        addButton('Under 16',()=>{note.textContent='AI practice is not available for under-16s.'});
         addButton('Cancel',()=>done(null));
         first.focus();
       }
       function permissionChoice() {
         actions.replaceChildren();
-        note.textContent='You only need to confirm this once per browser-tab session.';
+        heading.textContent='For a parent or legal guardian';
+        note.textContent=policy.scope === 'preview'
+          ? 'Test preview. Use invented answers and details only. The practice session lasts 30 minutes.'
+          : 'Permission applies to this tab for 30 minutes. Close the tab to stop the session.';
+        const info=document.createElement('p');
+        info.textContent='Netlify sends the written or dictated practice text to '+provider+' for feedback and safety checks. '+provider+' may retain data under its API policy. LCorals keeps no practice history in this session and asks for no name, date of birth or ID. Hand the device back after you confirm.';
+        actions.appendChild(info);
         const label=document.createElement('label');label.style.cssText='display:flex;gap:10px;align-items:start;line-height:1.5';
         const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.style.cssText='margin-top:5px;flex-shrink:0';
         const statement=document.createElement('span');
-        statement.textContent='I am 16 or 17 and I have permission from my parent or legal guardian to use LCorals AI practice. I understand the AI can make mistakes and I should not share private details.';
+        statement.textContent='I am the parent or legal guardian of this 16–17-year-old. I have read this information and give permission to use AI practice on this device for this session.';
         label.append(checkbox,statement);actions.appendChild(label);
         const privacy=document.createElement('a');privacy.href='/privacy.html';privacy.target='_blank';privacy.rel='noopener noreferrer';privacy.textContent='Privacy & AI';actions.appendChild(privacy);
-        const submit=addButton('Continue to practice',()=>{if(checkbox.checked)done('16-17-permission-declared')},true);
+        const submit=addButton('Confirm and return to the learner',()=>{
+          if(checkbox.checked)done({age:'16-17',guardian:true,notice:policy.notice});
+        },true);
         submit.disabled=true;
         checkbox.addEventListener('change',()=>{submit.disabled=!checkbox.checked});
         addButton('Back',ageChoices);addButton('Cancel',()=>done(null));
@@ -129,17 +147,41 @@ const LCSecurity = (() => {
     }
   }
 
+  let sessionPending;
+  function confirmSession() {
+    const current = activeSession();
+    if (current) return Promise.resolve(current);
+    sessionPending ??= (async () => {
+      const policy = await accessRequest({action:'policy'});
+      const decision = await askAge(policy);
+      if (!decision) throw error('AGE_RESTRICTED');
+      const granted = await accessRequest({action:'session',...decision});
+      if (typeof granted?.token !== 'string' || !Number.isFinite(granted.expiresAt)) throw error('UNAVAILABLE');
+      storeSession(granted);
+      return granted;
+    })().finally(()=>{sessionPending=null;});
+    return sessionPending;
+  }
+
   async function request(prompt) {
     if (typeof prompt !== 'string' || !prompt.trim()) throw error('INVALID_REQUEST');
-    const ageBand = await confirmAgeForPreview();
-    if (previewOnly() && ageBand !== '18-plus' && ageBand !== '16-17-permission-declared') throw error('AGE_RESTRICTED');
+    let timer;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 55000);
     try {
-      const response = await fetch('/.netlify/functions/gemini', {
-        method: 'POST', headers: { 'Content-Type': 'application/json', ...(ageBand ? { 'X-LCorals-Age-Band': ageBand } : {}) },
+      const send = granted => fetch(endpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-LCorals-Session': granted.token },
         body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }), signal: controller.signal
       });
+      let granted = await confirmSession();
+      timer = setTimeout(() => controller.abort(), 55000);
+      let response = await send(granted);
+      if (response.status === 403 && (await response.json().catch(()=>null))?.error?.code === 'AGE_REQUIRED') {
+        clearTimeout(timer);
+        if (session?.token === granted.token) storeSession(null);
+        granted = await confirmSession();
+        timer = setTimeout(() => controller.abort(), 55000);
+        response = await send(granted);
+      }
       if (!response.ok) {
         if (response.status === 422) {
           let code='SAFETY_BLOCKED';
@@ -149,6 +191,7 @@ const LCSecurity = (() => {
         if (response.status === 503) {
           try { const data=await response.json(); if (data?.error?.code==='SAFETY_UNAVAILABLE') throw error('SAFETY_UNAVAILABLE'); } catch (err) { if (err?.code==='SAFETY_UNAVAILABLE') throw err; }
         }
+        if (response.status === 403) throw error('AGE_RESTRICTED');
         if (response.status === 429) throw error('BUSY');
         if (response.status === 413) throw error('REQUEST_TOO_LARGE');
         if (response.status === 504) throw error('TIMEOUT');

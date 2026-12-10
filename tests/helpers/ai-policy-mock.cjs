@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const handler = fs.readFileSync(path.join(__dirname, '../../netlify/functions/gemini.js'), 'utf8')
     .replace(/^import [\s\S]*?from '[^']+';\n/, '')
-    .replace('export const handler', 'const handler');
+    .split('export default async function gemini')[0] + '\nconst handler = event => handleEvent(event, process.env, \'deploy-preview\');';
 const env = provider => ({
     LCORALS_AI_CONFIG: JSON.stringify({ provider, scope:'preview', budgetMicros:90000, minuteRequests:10, minorAccess:'synthetic' }),
     LCORALS_AI_SESSION_SECRET:'x'.repeat(43)

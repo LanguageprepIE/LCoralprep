@@ -34,7 +34,7 @@ function validContents(contents) {
 
 const header = (headers, name) => Object.entries(headers || {}).find(([key]) => key.toLowerCase() === name)?.[1];
 
-export const handler = async (event) => {
+async function handleEvent(event, env, deployContext) {
     if (event.httpMethod !== 'POST') return reply(405, 'METHOD', messages.invalid, { Allow: 'POST' });
     const contentType = Object.entries(event.headers || {}).find(([key]) => key.toLowerCase() === 'content-type')?.[1] || '';
     if (!/^application\/json(?:\s*;|\s*$)/i.test(contentType)) return reply(415, 'CONTENT_TYPE', messages.invalid);
@@ -43,7 +43,7 @@ export const handler = async (event) => {
     let body;
     try { body = JSON.parse(event.body); } catch { return reply(400, 'INVALID_REQUEST', messages.invalid); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return reply(400, 'INVALID_REQUEST', messages.invalid);
-    const config = configuration(process.env);
+    const config = configuration(env, deployContext);
     if (body.action === 'policy' && Object.keys(body).length === 1) {
         if (!config) return reply(503, 'UNAVAILABLE', messages.unavailable);
         return {
@@ -65,7 +65,7 @@ export const handler = async (event) => {
     const prompt = body.contents[0].parts[0].text;
     if (Buffer.byteLength(prompt, 'utf8') > MAX_INPUT_BYTES) return reply(413, 'REQUEST_TOO_LARGE', messages.large);
     if (!config) return reply(503, 'UNAVAILABLE', messages.unavailable);
-    const apiKey = process.env[config.provider === 'openai' ? 'OPENAI_API_KEY' : 'GEMINI_API_KEY'];
+    const apiKey = env[config.provider === 'openai' ? 'OPENAI_API_KEY' : 'GEMINI_API_KEY'];
     if (!apiKey) return reply(503, 'UNAVAILABLE', messages.unavailable);
     const session = sessionFromHeader(config, header(event.headers, 'x-lcorals-session'));
     if (!session) return {
@@ -73,14 +73,14 @@ export const handler = async (event) => {
         body: JSON.stringify({ error: { code: 'AGE_REQUIRED' }, policy: publicPolicy(config) })
     };
     try {
-        const denied = await admit(admissionStore(event, config.scope), config, session);
+        const denied = await admit(admissionStore(config.scope), config, session);
         if (denied) return reply(429, denied, messages.busy);
     } catch {
         diagnostic('admission_unavailable');
         return reply(503, 'UNAVAILABLE', messages.unavailable);
     }
     return config.provider === 'openai' ? requestOpenAI(prompt, apiKey) : requestGemini(body.contents, apiKey);
-};
+}
 
 async function requestGemini(contents, apiKey) {
     const controller = new AbortController();
@@ -208,4 +208,20 @@ async function requestOpenAI(prompt, apiKey) {
         diagnostic(controller.signal.aborted ? 'openai_timeout' : 'openai_network');
         return controller.signal.aborted ? reply(504, 'OPENAI_TIMEOUT', messages.timeout) : reply(503, 'OPENAI_NETWORK', messages.unavailable);
     } finally { clearTimeout(timer); }
+}
+
+export default async function gemini(request, context) {
+    const length = Number(request.headers.get('content-length'));
+    if (length > MAX_BODY_BYTES) {
+        const response = reply(413, 'REQUEST_TOO_LARGE', messages.large);
+        return new Response(response.body, { status: response.statusCode, headers: response.headers });
+    }
+    const env = Object.fromEntries(['LCORALS_AI_CONFIG', 'LCORALS_AI_SESSION_SECRET', 'OPENAI_API_KEY', 'GEMINI_API_KEY']
+        .map(name => [name, globalThis.Netlify?.env?.get(name) ?? process.env[name]]));
+    const event = {
+        httpMethod: request.method, headers: Object.fromEntries(request.headers),
+        body: request.method === 'POST' ? await request.text() : undefined
+    };
+    const response = await handleEvent(event, env, context.deploy.context);
+    return new Response(response.body, { status: response.statusCode, headers: response.headers });
 }

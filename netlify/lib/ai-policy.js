@@ -1,6 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { connectLambda, getStore } from '@netlify/blobs';
-import previewPolicy from './preview-policy.js';
+import { getStore } from '@netlify/blobs';
 
 export const MAX_INPUT_BYTES = 48000;
 export const MAX_OUTPUT_TOKENS = 3000;
@@ -12,12 +11,15 @@ const MINUTE_MS = 60_000;
 const SESSION_REQUESTS = 32;
 const CLAIM_ATTEMPTS = 10;
 const NOTICE_VERSION = 'work08-v1';
+const previewPolicy = { provider:'openai', scope:'preview', budgetMicros:945000, minuteRequests:18, minorAccess:'synthetic' };
 
-export function configuration(env) {
+export function configuration(env, deployContext) {
     try {
+        const scopeForDeploy = { 'deploy-preview':'preview', production:'production' }[deployContext];
+        if (!scopeForDeploy) return null;
         const configured = Boolean(env.LCORALS_AI_CONFIG?.trim());
-        const config = configured ? JSON.parse(env.LCORALS_AI_CONFIG) : previewPolicy;
-        if (!config) { console.warn('[lcorals:configuration] no compiled or runtime policy'); return null; }
+        const config = configured ? JSON.parse(env.LCORALS_AI_CONFIG) : (scopeForDeploy === 'preview' ? previewPolicy : null);
+        if (!config) return null;
         // A synthetic-only preview can derive a domain-separated signer from
         // its existing key. A managed deployment requires a separate secret.
         const secret = env.LCORALS_AI_SESSION_SECRET || (!configured && config.scope === 'preview' && env.OPENAI_API_KEY
@@ -25,14 +27,11 @@ export function configuration(env) {
             : null);
         const { provider, scope, budgetMicros, minuteRequests, minorAccess } = config;
         if (!['openai','gemini'].includes(provider) || !['preview','production'].includes(scope) ||
-            (previewPolicy && scope !== 'preview') ||
+            scope !== scopeForDeploy ||
             !Number.isSafeInteger(budgetMicros) || budgetMicros < 0 ||
             budgetMicros > RESERVATION_MICROS * 10000 ||
             !Number.isSafeInteger(minuteRequests) || minuteRequests < 1 || minuteRequests > 120 ||
-            typeof secret !== 'string' || secret.length < 43) {
-            console.warn('[lcorals:configuration] ' + (secret ? 'invalid settings' : 'missing signing material'));
-            return null;
-        }
+            typeof secret !== 'string' || secret.length < 43) return null;
         return { provider, scope, budgetMicros, minuteRequests, minorAccess: provider === 'openai' &&
             (scope === 'preview' ? minorAccess === 'synthetic' : minorAccess === 'approved'),
             secret };
@@ -77,8 +76,7 @@ export const publicPolicy = config => ({
     provider: config.provider, scope: config.scope, minorAccess: config.minorAccess, notice: NOTICE_VERSION
 });
 
-export function admissionStore(event, scope) {
-    connectLambda(event);
+export function admissionStore(scope) {
     // Scope separation persists across redeploys and provider switches.
     return getStore({ name: 'lcorals-ai-admission-v1-' + scope, consistency: 'strong' });
 }

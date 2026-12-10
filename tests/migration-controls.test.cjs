@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 
+const deployed = (policy, env, context = 'deploy-preview') => policy.configuration(env, context);
 const modules = import('../netlify/lib/ai-policy.js');
 const configured = (provider = 'openai', scope = 'preview', overrides = {}) => ({
     LCORALS_AI_SESSION_SECRET: 'x'.repeat(43),
@@ -31,7 +32,7 @@ function sharedStore() {
 }
 test('signed session requires active guardian confirmation and expires server-side', async () => {
     const policy = await modules;
-    const config = policy.configuration(configured());
+    const config = deployed(policy,configured());
     const fine = {age:'16-17', guardian:true, notice:policy.publicPolicy(config).notice};
     for (const a of [{age:'under-16'}, {age:'16-17'}, {...fine,guardian:false}, {...fine,notice:'old'}, {...fine,name:'fictional'}])
         assert.equal(grant(policy,config,a),null);
@@ -39,16 +40,16 @@ test('signed session requires active guardian confirmation and expires server-si
     assert.equal(policy.sessionFromHeader(config,issued.token).age,'16-17');
     assert.equal(policy.sessionFromHeader(config,issued.token,issued.expiresAt),null);
     assert.equal(policy.sessionFromHeader(config,issued.token.slice(0,-1)+(issued.token.endsWith('a')?'b':'a')),null);
-    assert.equal(grant(policy,policy.configuration(configured('openai','production')),fine),null);
-    assert.equal(grant(policy,policy.configuration(configured('gemini')),fine),null);
+    assert.equal(grant(policy,deployed(policy,configured('openai','production'),'production'),fine),null);
+    assert.equal(grant(policy,deployed(policy,configured('gemini')),fine),null);
 });
 test('provider configuration is explicit, independent by scope and invalidates old grants on manual reversal', async () => {
     const policy = await modules;
     assert.equal(policy.configuration({}),null);
-    assert.equal(policy.configuration(configured('other')),null);
-    const openai = policy.configuration(configured());
-    const gemini = policy.configuration(configured('gemini'));
-    const production = policy.configuration(configured('openai','production'));
+    assert.equal(deployed(policy,configured('other')),null);
+    const openai = deployed(policy,configured());
+    const gemini = deployed(policy,configured('gemini'));
+    const production = deployed(policy,configured('openai','production'),'production');
     const token = grant(policy,openai).token;
     assert.equal(policy.sessionFromHeader(gemini,token),null);
     assert.equal(policy.sessionFromHeader(production,token),null);
@@ -56,19 +57,19 @@ test('provider configuration is explicit, independent by scope and invalidates o
 });
 test('independent instances reserve exactly two affordable calls and continue counting after provider reversal', async () => {
     const policy = await modules;
-    const config = policy.configuration(configured());
+    const config = deployed(policy,configured());
     const store = sharedStore();
     const session = policy.sessionFromHeader(config,grant(policy,config).token);
     const outcomes = await Promise.all(Array.from({length:8},()=>policy.admit(store(),config,session)));
     assert.equal(outcomes.filter(value=>value===null).length,2);
     assert.equal(outcomes.filter(value=>value==='BUDGET_EXHAUSTED').length,6);
-    const gemini = policy.configuration(configured('gemini'));
+    const gemini = deployed(policy,configured('gemini'));
     const replacement = policy.sessionFromHeader(gemini,grant(policy,gemini).token);
     assert.equal(await policy.admit(store(),gemini,replacement),'BUDGET_EXHAUSTED');
 });
 test('a global burst cap wins across sessions, and storage failure admits no requests', async () => {
     const policy = await modules;
-    const config = policy.configuration(configured('openai','preview',{budgetMicros:450000,minuteRequests:2}));
+    const config = deployed(policy,configured('openai','preview',{budgetMicros:450000,minuteRequests:2}));
     const store = sharedStore();
     const sessions = Array.from({length:6},()=>policy.sessionFromHeader(config,grant(policy,config).token));
     const outcomes = await Promise.all(sessions.map(session=>policy.admit(store(),config,session)));

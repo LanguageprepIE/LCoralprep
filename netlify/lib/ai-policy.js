@@ -15,9 +15,9 @@ const NOTICE_VERSION = 'work08-v1';
 
 export function configuration(env) {
     try {
-        const configured = env.LCORALS_AI_CONFIG !== undefined;
+        const configured = Boolean(env.LCORALS_AI_CONFIG?.trim());
         const config = configured ? JSON.parse(env.LCORALS_AI_CONFIG) : previewPolicy;
-        if (!config) return null;
+        if (!config) { console.warn('[lcorals:configuration] no compiled or runtime policy'); return null; }
         // A synthetic-only preview can derive a domain-separated signer from
         // its existing key. A managed deployment requires a separate secret.
         const secret = env.LCORALS_AI_SESSION_SECRET || (!configured && config.scope === 'preview' && env.OPENAI_API_KEY
@@ -29,7 +29,10 @@ export function configuration(env) {
             !Number.isSafeInteger(budgetMicros) || budgetMicros < 0 ||
             budgetMicros > RESERVATION_MICROS * 10000 ||
             !Number.isSafeInteger(minuteRequests) || minuteRequests < 1 || minuteRequests > 120 ||
-            typeof secret !== 'string' || secret.length < 43) return null;
+            typeof secret !== 'string' || secret.length < 43) {
+            console.warn('[lcorals:configuration] ' + (secret ? 'invalid settings' : 'missing signing material'));
+            return null;
+        }
         return { provider, scope, budgetMicros, minuteRequests, minorAccess: provider === 'openai' &&
             (scope === 'preview' ? minorAccess === 'synthetic' : minorAccess === 'approved'),
             secret };

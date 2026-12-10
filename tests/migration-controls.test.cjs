@@ -113,3 +113,65 @@ test('guardian dialogue blocks under 16 and only sends practice after confirmati
         assert.equal(calls.length,4);
     } finally {win.close();}
 });
+
+test('deployed handler contract switches providers and closes on a shared budget with the real Blobs SDK', async () => {
+    const {setEnvironmentContext} = await import('@netlify/blobs');
+    const {default:handle} = await import('../netlify/functions/gemini.js');
+    const keys = new Set();
+    const suppliers = [];
+    let config = configured('openai','preview',{budgetMicros:270000});
+    const priorFetch = global.fetch;
+    const priorNetlify = global.Netlify;
+    const runtime = new Map();
+    global.Netlify = {env:{set:(name,value)=>runtime.set(name,value),get:name=>runtime.get(name) ?? ({
+        ...config,OPENAI_API_KEY:'synthetic-test-openai',GEMINI_API_KEY:'synthetic-test-gemini'
+    })[name]}};
+    setEnvironmentContext({
+        siteID:'fictional-site', token:'fictional-storage-token',
+        edgeURL:'https://edge.fixture.invalid', uncachedEdgeURL:'https://strong.fixture.invalid'
+    });
+    global.fetch = async (url,init) => {
+        const target = new URL(url);
+        if (target.hostname.endsWith('.fixture.invalid')) {
+            assert.equal(target.hostname,'strong.fixture.invalid');
+            if (init.method.toUpperCase()==='HEAD') return new Response(null,{status:keys.has(target.pathname)?200:404});
+            assert.equal(init.method.toUpperCase(),'PUT');
+            assert.equal(new Headers(init.headers).get('if-none-match'),'*');
+            if (keys.has(target.pathname)) return new Response(null,{status:412});
+            keys.add(target.pathname);
+            return new Response(null,{status:200});
+        }
+        suppliers.push(target.hostname);
+        if(target.hostname==='api.openai.com') {
+            const mod={type:'moderation_result',categories:{}};
+            return Response.json({status:'completed',moderation:{input:mod,output:mod},
+                output:[{type:'message',content:[{type:'output_text',text:'Test Luna'}]}]});
+        }
+        return Response.json({candidates:[{content:{parts:[{text:'Test Gemini'}]}}]});
+    };
+    function post(body,token,context='deploy-preview') {
+        return handle(new Request('https://example.test/.netlify/functions/gemini',{
+            method:'POST',headers:{'Content-Type':'application/json',...(token?{'X-LCorals-Session':token}:{})},
+            body:JSON.stringify(body)
+        }),{deploy:{context}});
+    }
+    const answer={contents:[{parts:[{text:'A fictional answer.'}]}]};
+    try {
+        assert.equal((await post({action:'policy'},null,'production')).status,503);
+        assert.equal((await post(answer)).status,403);
+        const adult={action:'session',age:'adult'};
+        const luna=(await (await post(adult)).json()).token;
+        assert.equal((await post(answer,luna)).headers.get('X-LCorals-Provider'),'openai-luna');
+        config=configured('gemini','preview',{budgetMicros:270000});
+        assert.equal((await post(answer,luna)).status,403);
+        const gemini=(await (await post(adult)).json()).token;
+        assert.equal((await post(answer,gemini)).headers.get('X-LCorals-Provider'),'gemini');
+        const closed=await post(answer,gemini);
+        assert.equal(closed.status,429);
+        assert.equal((await closed.json()).error.code,'BUDGET_EXHAUSTED');
+        assert.deepEqual(suppliers,['api.openai.com','generativelanguage.googleapis.com']);
+    } finally {
+        global.fetch=priorFetch;
+        global.Netlify=priorNetlify;
+    }
+});

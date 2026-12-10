@@ -38,7 +38,7 @@ test('server accepts a long HL/mock prompt verbatim with the unchanged model and
   const long='Higher Level mock\n'+('Respuesta extensa en español.\n'.repeat(950));
   const b=backend((url,options)=>{
     assert.match(url,/models\/gemini-3\.5-flash-lite:generateContent\?key=/);
-    assert.deepEqual(JSON.parse(options.body),{...JSON.parse(valid(long).body),generationConfig:{maxOutputTokens:3000}});
+    assert.deepEqual(JSON.parse(options.body),{...JSON.parse(valid(long).body),generationConfig:{maxOutputTokens:3000,thinkingConfig:{thinkingLevel:'MINIMAL'}}});
     return upstream(generated());
   });
   const result=await b.run(valid(long));assert.equal(result.statusCode,200);assert.equal(b.calls(),1);

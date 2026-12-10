@@ -3,8 +3,9 @@ import { getStore } from '@netlify/blobs';
 
 export const MAX_INPUT_BYTES = 48000;
 export const MAX_OUTPUT_TOKENS = 3000;
-// Reserve 4.5 cents for either model, at >2× the current worst-case
-// Standard price for these limits, including framing and uncached input.
+// Every unit is USD 0.045. Reserve one for Luna and five for Gemini.
+// Gemini's extra headroom covers the published model output ceiling even
+// if hidden reasoning is accounted for separately from visible output.
 export const RESERVATION_MICROS = 45000;
 const SESSION_MS = 30 * 60_000;
 const MINUTE_MS = 60_000;
@@ -104,14 +105,17 @@ async function claim(store, prefix, capacity) {
 
 export async function admit(store, config, session, now = Date.now()) {
     const units = Math.floor(config.budgetMicros / RESERVATION_MICROS);
-    if (!units) return 'BUDGET_EXHAUSTED';
+    const required = config.provider === 'gemini' ? 5 : 1;
+    if (units < required) return 'BUDGET_EXHAUSTED';
     // The namespace is constant. Changing a budget never clears past slots.
     // Per-window limits remain fixed while a deployment is serving requests.
     const minute = Math.floor(now / MINUTE_MS);
     if (!await claim(store, 'rate/' + minute, config.minuteRequests)) return 'LOCAL_RATE_LIMIT';
     const expiry = Math.floor(session.expiresAt / MINUTE_MS);
     if (!await claim(store, 'session/' + expiry + '/' + session.id, SESSION_REQUESTS)) return 'SESSION_LIMIT';
-    if (!await claim(store, 'budget', units)) return 'BUDGET_EXHAUSTED';
+    for (let slot = 0; slot < required; slot++) {
+        if (!await claim(store, 'budget', units)) return 'BUDGET_EXHAUSTED';
+    }
     // Never start an upstream call after the reservation window or session expires.
     // Partial and uncertain reservations are deliberately spent and never reused.
     const admittedAt = Date.now();

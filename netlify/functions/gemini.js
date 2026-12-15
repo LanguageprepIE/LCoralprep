@@ -125,8 +125,9 @@ async function meteredPractice(store,config,session,prompt,contents,apiKey) {
     for(let attempt=0;attempt<2;attempt++) {
         const ticket=await reserve(store,config,session,Buffer.byteLength(prompt,'utf8'));
         if(typeof ticket==='string') {
-            if(ticket==='CAPACITY_BUSY' && !attempt && Date.now()-start<5500) {
-                await new Promise(resolve=>setTimeout(resolve,1500+Math.random()*1800));
+            if(ticket==='CAPACITY_BUSY' && !attempt && Date.now()-start<8000) {
+                // Stagger one additional wave while leaving time for a complete response.
+                await new Promise(resolve=>setTimeout(resolve,Math.max(150,7000+Math.random()*1300-(Date.now()-start))));
                 continue;
             }
             return reply(429,ticket,messages.busy,{'Retry-After':ticket==='CAPACITY_BUSY'?'5':'60'});
@@ -136,15 +137,14 @@ async function meteredPractice(store,config,session,prompt,contents,apiKey) {
         try {
             if(!await permissionActive(store,session) || Date.now()>=session.expiresAt)
                 return reply(403,'AGE_REQUIRED',messages.invalid);
-            if(Date.now()-start>9500 || Date.now()-ticket.at>5000)
+            if(Date.now()-start>11500 || Date.now()-ticket.at>5000)
                 return reply(429,'CAPACITY_BUSY',messages.busy);
             meter.notBilled=false;
             response=ticket.gemini ? await requestGemini(contents,apiKey) :
-                await requestOpenAI(prompt,apiKey,meter);
+                await requestOpenAI(prompt,apiKey,meter,Math.min(UPSTREAM_TIMEOUT_MS,49000-(Date.now()-start)));
         } finally {
             try {
                 if(!await settle(store,ticket,meter.usage,meter.notBilled)) diagnostic('meter_unconfirmed');
-                else if(config.scope==='preview' && response) response.headers['X-Preview-Limits']='settled-'+(meter.usage?.total_tokens??0);
             } catch { diagnostic('meter_reservation_retained'); }
         }
         if(!attempt && meter.retry && Date.now()-start+meter.retry<8000) {
@@ -216,9 +216,9 @@ function classifyModeration(result) {
     return 'ok';
 }
 
-async function requestOpenAI(prompt, apiKey, meter={}) {
+async function requestOpenAI(prompt, apiKey, meter={}, timeout=UPSTREAM_TIMEOUT_MS) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeout);
     try {
         const response = await fetch('https://api.openai.com/v1/responses', {
             method: 'POST',

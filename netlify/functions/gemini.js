@@ -112,7 +112,7 @@ async function handleEvent(event, env, deployContext) {
         diagnostic('admission_unavailable');
         return reply(503, 'UNAVAILABLE', messages.unavailable);
     }
-    return config.provider === 'openai' ? requestOpenAI(prompt, apiKey) : requestGemini(body.contents, apiKey);
+    return config.provider === 'openai' ? requestOpenAI(prompt, apiKey, config.scope) : requestGemini(body.contents, apiKey);
 }
 
 async function requestGemini(contents, apiKey) {
@@ -176,7 +176,7 @@ function classifyModeration(result) {
     return 'ok';
 }
 
-async function requestOpenAI(prompt, apiKey) {
+async function requestOpenAI(prompt, apiKey, scope) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
     try {
@@ -240,7 +240,7 @@ async function requestOpenAI(prompt, apiKey) {
             return reply(422, 'SAFETY_BLOCKED', 'This content cannot be displayed as language practice.');
         const advice = Boolean(data?.moderation?.input?.categories?.['self-harm']);
         return { statusCode: 200,
-            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-LCorals-Provider': 'openai-luna' },
+            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-LCorals-Provider': 'openai-luna', ...(scope==='preview'?{'X-Preview-Limits':limits.join('/')+' '+[data.usage?.input_tokens,data.usage?.input_tokens_details?.cached_tokens,data.usage?.output_tokens].map(n=>Number(n)||0).join('/')}:{}) },
             body: JSON.stringify({ candidates: [{ content: { parts: [{ text: outputText }] } }], ...(advice ? { safety_advisory: 'wellbeing' } : {}) }) };
     } catch {
         diagnostic(controller.signal.aborted ? 'openai_timeout' : 'openai_network');

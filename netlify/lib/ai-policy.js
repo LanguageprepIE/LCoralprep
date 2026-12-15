@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+export { reserve, settle } from './capacity.js';
 import { getStore } from '@netlify/blobs';
 
 export const MAX_INPUT_BYTES = 48000;
@@ -7,7 +8,7 @@ export const MAX_OUTPUT_TOKENS = 3000;
 // Gemini's extra headroom covers the published model output ceiling even
 // if hidden reasoning is accounted for separately from visible output.
 export const RESERVATION_MICROS = 45000;
-const SESSION_MS = 30 * 60_000;
+const SESSION_MS = 60 * 60_000;
 const MINUTE_MS = 60_000;
 const SESSION_REQUESTS = 32;
 const CLAIM_ATTEMPTS = 10;
@@ -36,9 +37,9 @@ export function configuration(env, deployContext) {
             scope !== scopeForDeploy ||
             !Number.isSafeInteger(budgetMicros) || budgetMicros < 0 ||
             budgetMicros > RESERVATION_MICROS * 10000 ||
-            !Number.isSafeInteger(minuteRequests) || minuteRequests < 1 || minuteRequests > 120 ||
+            !Number.isSafeInteger(minuteRequests) || minuteRequests < 1 || minuteRequests > 500 ||
             typeof secret !== 'string' || secret.length < 43) return null;
-        return { provider, scope, budgetMicros, minuteRequests, minorAccess: provider === 'openai' &&
+        return { provider, scope, budgetMicros, minuteRequests, monthly:scope==='production'||!configured||config.monthly===true, minorAccess: provider === 'openai' &&
             (scope === 'preview' ? minorAccess === 'synthetic' : minorAccess === 'approved'),
             secret };
     } catch {
@@ -140,8 +141,12 @@ export async function renewPermission(store, config, grant, pin, now = Date.now(
     if (await store.getMetadata(revokedKey(grant.id,grant.expiresAt)) !== null) return null;
     if (grant.mode === 'shared') {
         if (typeof pin !== 'string' || !/^\d{6}$/.test(pin)) return null;
-        if (!await claim(store,'unlock/' + Math.floor(now / MINUTE_MS) + '/' + grant.id,8)) return 'PIN_RATE_LIMIT';
-        if (!timingSafeEqual(Buffer.from(grant.pinDigest),Buffer.from(pinDigest(config,grant.id,pin)))) return 'PIN_INVALID';
+        const bucket='unlock/' + Math.floor(now / MINUTE_MS) + '/' + grant.id;
+        const correct=timingSafeEqual(Buffer.from(grant.pinDigest),Buffer.from(pinDigest(config,grant.id,pin)));
+        if (!correct || !config.monthly) {
+            if (!await claim(store,bucket,8)) return 'PIN_RATE_LIMIT';
+            if (!correct) return 'PIN_INVALID';
+        } else if (await store.getMetadata(bucket+'/7')!==null) return 'PIN_RATE_LIMIT';
     }
     return minorAccess(config,grant,now);
 }

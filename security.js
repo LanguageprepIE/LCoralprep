@@ -5,6 +5,8 @@ const LCSecurity = (() => {
     INVALID_REQUEST: 'The practice request could not be read. Please try again.',
     REQUEST_TOO_LARGE: 'This practice request is too large to send. Your answer has not been sent.',
     UNAVAILABLE: 'AI practice is temporarily unavailable. Your answer is still on this page. Please try again later.',
+    BUDGET: 'AI practice has reached its spending limit. Your answer is still on this page. Please tell your teacher or try again later.',
+    RATE: 'Please wait a minute before trying again. Your answer is still on this page.',
     BUSY: 'AI practice is busy or its usage allowance has been reached. Your answer is still on this page. Please try again later.',
     TIMEOUT: 'The AI took too long to respond. Your answer is still on this page. Please try again.',
     INVALID_RESPONSE: 'The AI did not return a complete response. Your answer is still on this page. Please try again.',
@@ -281,7 +283,18 @@ const LCSecurity = (() => {
     return sessionPending;
   }
 
-  async function request(prompt) {
+  // A double tap shares only the in-flight response, never a completed answer.
+  const pendingRequests = new Map();
+  function request(prompt) {
+    const key = permissionVersion + ':' + prompt;
+    if (!pendingRequests.has(key)) {
+      const result = sendPractice(prompt).finally(() => pendingRequests.delete(key));
+      pendingRequests.set(key, result);
+    }
+    return pendingRequests.get(key);
+  }
+
+  async function sendPractice(prompt) {
     if (typeof prompt !== 'string' || !prompt.trim()) throw error('INVALID_REQUEST');
     let timer;
     const controller = new AbortController();
@@ -311,7 +324,12 @@ const LCSecurity = (() => {
           try { const data=await response.json(); if (data?.error?.code==='SAFETY_UNAVAILABLE') throw error('SAFETY_UNAVAILABLE'); } catch (err) { if (err?.code==='SAFETY_UNAVAILABLE') throw err; }
         }
         if (response.status === 403) throw error('AGE_RESTRICTED');
-        if (response.status === 429) throw error('BUSY');
+        if (response.status === 429) {
+          const code=(await response.json().catch(()=>null))?.error?.code;
+          if (['BUDGET_EXHAUSTED','OPENAI_QUOTA'].includes(code)) throw error('BUDGET');
+          if (['LOCAL_RATE_LIMIT','SESSION_LIMIT','OPENAI_RATE_LIMIT'].includes(code)) throw error('RATE');
+          throw error('BUSY');
+        }
         if (response.status === 413) throw error('REQUEST_TOO_LARGE');
         if (response.status === 504) throw error('TIMEOUT');
         throw error('UNAVAILABLE');

@@ -1,4 +1,4 @@
-import { admissionStore, admit, configuration, issueSession, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS,
+import { reserve, settle, admissionStore, admit, configuration, issueSession, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS,
     authorizePractice, grantFromRequest, issuePermission, permissionActive, permissionCookie, publicPolicy, readPermissionCookie,
     renewPermission, revokePermission, sessionFromHeader } from '../lib/ai-policy.js';
 
@@ -105,6 +105,9 @@ async function handleEvent(event, env, deployContext) {
     try {
         const store = admissionStore(config.scope);
         if (!await authorizePractice(store,session)) return reply(403,'AGE_REQUIRED',messages.invalid);
+        if (config.monthly) {
+            return await meteredPractice(store,config,session,prompt,body.contents,apiKey);
+        }
         const denied = await admit(store, config, session);
         if (denied) return reply(429, denied, messages.busy);
         if (!await permissionActive(store,session)) return reply(403,'AGE_REQUIRED',messages.invalid);
@@ -113,6 +116,43 @@ async function handleEvent(event, env, deployContext) {
         return reply(503, 'UNAVAILABLE', messages.unavailable);
     }
     return config.provider === 'openai' ? requestOpenAI(prompt, apiKey) : requestGemini(body.contents, apiKey);
+}
+
+// Retry only a known, unbilled rejection. Ambiguous timeouts and 5xx
+// never trigger duplicate model calls. Shared tokens are consumed just once.
+async function meteredPractice(store,config,session,prompt,contents,apiKey) {
+    const start=Date.now();
+    for(let attempt=0;attempt<2;attempt++) {
+        const ticket=await reserve(store,config,session,Buffer.byteLength(prompt,'utf8'));
+        if(typeof ticket==='string') {
+            if(ticket==='CAPACITY_BUSY' && !attempt && Date.now()-start<8000) {
+                // Stagger one additional wave while leaving time for a complete response.
+                await new Promise(resolve=>setTimeout(resolve,Math.max(150,7000+Math.random()*1300-(Date.now()-start))));
+                continue;
+            }
+            return reply(429,ticket,messages.busy,{'Retry-After':ticket==='CAPACITY_BUSY'?'5':'60'});
+        }
+        let response;
+        const meter={notBilled:true};
+        try {
+            if(!await permissionActive(store,session) || Date.now()>=session.expiresAt)
+                return reply(403,'AGE_REQUIRED',messages.invalid);
+            if(Date.now()-start>11500 || Date.now()-ticket.at>5000)
+                return reply(429,'CAPACITY_BUSY',messages.busy);
+            meter.notBilled=false;
+            response=ticket.gemini ? await requestGemini(contents,apiKey) :
+                await requestOpenAI(prompt,apiKey,meter,Math.min(UPSTREAM_TIMEOUT_MS,49000-(Date.now()-start)));
+        } finally {
+            try {
+                if(!await settle(store,ticket,meter.usage,meter.notBilled)) diagnostic('meter_unconfirmed');
+            } catch { diagnostic('meter_reservation_retained'); }
+        }
+        if(!attempt && meter.retry && Date.now()-start+meter.retry<8000) {
+            await new Promise(resolve=>setTimeout(resolve,meter.retry));
+            continue;
+        }
+        return response;
+    }
 }
 
 async function requestGemini(contents, apiKey) {
@@ -176,9 +216,9 @@ function classifyModeration(result) {
     return 'ok';
 }
 
-async function requestOpenAI(prompt, apiKey) {
+async function requestOpenAI(prompt, apiKey, meter={}, timeout=UPSTREAM_TIMEOUT_MS) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeout);
     try {
         const response = await fetch('https://api.openai.com/v1/responses', {
             method: 'POST',
@@ -190,6 +230,7 @@ async function requestOpenAI(prompt, apiKey) {
             signal: controller.signal
         });
         if (!response.ok) {
+            meter.notBilled=[400,401,402,403,429].includes(response.status);
             diagnostic(`openai_http_${response.status === 429 ? '429' : [401,402,403].includes(response.status) ? 'auth' : response.status >= 500 ? '5xx' : 'other'}`);
             if (response.status === 429) {
                 let errorCode = '';
@@ -202,6 +243,10 @@ async function requestOpenAI(prompt, apiKey) {
                 const quotaCodes = new Set(['insufficient_quota','credit_balance_exhausted','organization_usage_limit_exceeded','organization_spend_limit_exceeded','project_spend_limit_exceeded']);
                 const classification = quotaCodes.has(errorCode) ? 'OPENAI_QUOTA' : ['rate_limit_exceeded','rate_limit_error','slow_down'].includes(errorCode) ? 'OPENAI_RATE_LIMIT' : 'OPENAI_RATE_UNKNOWN';
                 diagnostic('openai_429_' + classification.toLowerCase());
+                const retryAfter=response.headers?.get?.('retry-after');
+                const wait=retryAfter ? Number(retryAfter)*1000 : 1600;
+                if(classification==='OPENAI_RATE_LIMIT' && Number.isFinite(wait) && wait>=0)
+                    meter.retry=Math.max(1000,wait)+Math.random()*700;
                 return reply(429, classification, messages.busy);
             }
             if ([401,402,403].includes(response.status)) return reply(503, `OPENAI_HTTP_${response.status}`, messages.unavailable);
@@ -212,6 +257,7 @@ async function requestOpenAI(prompt, apiKey) {
             if (controller.signal.aborted) throw error;
             return reply(502, 'INVALID_RESPONSE', messages.response);
         }
+        meter.usage=data?.usage;
         // An input safety decision takes priority even if generation was incomplete.
         const inputSafety = classifyModeration(data?.moderation?.input);
         if (inputSafety === 'support')

@@ -196,3 +196,14 @@ test('unchanged language prompt builders retain baseline content; Spanish scorin
  assert.match(es,/LEVEL REFERENCE \(not a formal exam-to-CEFR equivalence\)/);
  assert.match(es,/Give full marks when Band 1 criteria are fully met/);
 });
+
+test('double taps share only pending practice and an exhausted budget is not retried',async()=>{
+  const c=client(()=>upstream(generated()));
+  await Promise.all([c.api.request('same practice'),c.api.request('same practice')]);
+  assert.equal(c.calls(),1);
+  await c.api.request('same practice');
+  assert.equal(c.calls(),2);
+  const closed=client(()=>upstream({error:{code:'BUDGET_EXHAUSTED'}},429));
+  await assert.rejects(closed.api.request('same practice'),e=>e.code==='BUDGET');
+  assert.equal(closed.calls(),1);
+});

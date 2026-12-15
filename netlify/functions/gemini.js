@@ -212,6 +212,11 @@ async function requestOpenAI(prompt, apiKey) {
             if (controller.signal.aborted) throw error;
             return reply(502, 'INVALID_RESPONSE', messages.response);
         }
+        // Only numeric provider limits and usage, never credentials, IDs or content.
+        const limits = ['requests','tokens','project-requests','project-tokens'].map(key =>
+            Number(response.headers?.get?.('x-ratelimit-limit-' + key)) || 0);
+        diagnostic('luna_capacity ' + limits.join('/') + ' usage ' +
+            [data?.usage?.input_tokens,data?.usage?.input_tokens_details?.cached_tokens,data?.usage?.output_tokens].map(n=>Number(n)||0).join('/'));
         // An input safety decision takes priority even if generation was incomplete.
         const inputSafety = classifyModeration(data?.moderation?.input);
         if (inputSafety === 'support')

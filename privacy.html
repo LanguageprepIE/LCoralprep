@@ -22,6 +22,7 @@
     footer { margin:22px 0; color:#94a3b8; text-align:center; font-size:.78rem; }
     a { color:var(--blue); }
   </style>
+<script src="/security.js" defer></script>
 </head>
 <body>
 <main>
@@ -34,8 +35,15 @@
     <p>LCOrals does not record or store your voice or audio. If you tap the microphone on your keyboard, your device or its dictation service turns your speech into text. LCOrals receives the resulting text, not an audio recording.</p>
 
     <h2>When you ask for AI feedback</h2>
-    <p>The text of your answer is sent through the services LCOrals uses to generate feedback. At present, the request goes through Netlify and is processed by Google Gemini. LCOrals does not keep a student account or an individual history of your answers.</p>
-
+    <p>LCorals sends your answer and relevant practice context through Netlify to the AI provider named in the practice dialogue. The provider may be OpenAI or Google Gemini. LCorals does not create student accounts or keep individual answer histories. When OpenAI is used, Responses storage is disabled. OpenAI may still keep abuse monitoring logs, normally for up to 30 days, subject to its API policy and exceptions.</p>
+    <h2>Age and parent or guardian permission</h2>
+    <p>AI practice is for people aged 16 or over. Where access for ages 16–17 is enabled, a parent or legal guardian reads the notice and actively confirms permission. LCorals asks for no name, date of birth or identification and does not independently check the adult’s age, identity or relationship.</p>
+    <p>On a learner’s personal device and private browser profile, an essential secure cookie keeps permission for 30 days. Use this option only if the learner alone uses that profile. On a shared device, permission is kept in the current page for up to two hours, with a private six-digit code required before each AI request. Close the page or select End shared practice before handing over the device.</p>
+    <p>Short security tokens let the site check an existing permission. Renewing a security token does not extend the underlying permission. LCorals keeps request and withdrawal records under random identifiers. These records do not include answers, audio, names, birth dates or PINs. Withdrawal stops future requests under that permission. An AI request that has already started may finish, and provider retention still applies.</p>
+    <button type="button" onclick="LCSecurity.withdrawPermission(document.getElementById('lc-withdraw-status'))">Withdraw permission on this device</button>
+    <span id="lc-withdraw-status" role="status"></span>
+    <h2>Safety checks and reporting</h2>
+    <p>Automated checks can interrupt feedback and can make mistakes. LCorals does not monitor answers in real time or alert families or schools. You can report a problem without sending your transcript or other private details. Formspree processes reports you submit. <a href="/safety.html">Safety and reporting</a>.</p>
     <h2>Keep personal details out of answers</h2>
     <p>You do not need to give real full names, email addresses, phone numbers or other unnecessary personal information. For example, if a practice question asks about a friend or family member, a first name or a made-up name is enough.</p>
 

@@ -9,6 +9,9 @@ const tick=()=>new Promise(resolve=>setTimeout(resolve,10));
 async function fixture(lang){
  const dom=new JSDOM(read(`${lang}/index.html`).replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,''),{runScripts:'dangerously',url:`https://fixture.invalid/${lang}/`,pretendToBeVisual:true});
  const w=dom.window,d=w.document,errors=[];
+ // Disconnect test-only observers before destroying jsdom's document.
+ const observers=[],NativeMutationObserver=w.MutationObserver;
+ w.MutationObserver=class extends NativeMutationObserver{constructor(callback){super(callback);observers.push(this);}};
  dom.virtualConsole.on('jsdomError',e=>errors.push(String(e)));
  w.__xss=0;w.alert=s=>errors.push('alert: '+s);w.console.error=(...a)=>errors.push(a.map(String).join(' '));
  w.fetch=()=>{throw Error('NETWORK DISABLED');};w.HTMLElement.prototype.scrollIntoView=()=>{};
@@ -17,7 +20,7 @@ async function fixture(lang){
  Object.defineProperty(w,'speechSynthesis',{value:{cancel(){},getVoices:()=>[],speak(){}}});
  w.eval(read('security.js')+'\n'+read('oral-scoring.js')+'\n'+read(`${lang}/script.js`)+'\n'+read('accessibility.js'));
  await new Promise(resolve=>w.addEventListener('load',resolve,{once:true}));await tick();
- return {w,d,errors,close:()=>w.close()};
+ return {w,d,errors,close:()=>{for(const observer of observers)observer.disconnect();w.close();}};
 }
 function clean(f,element){
  assert.ok(element);assert.equal(element.querySelectorAll('img,script,svg,iframe,object').length,0);
@@ -98,5 +101,51 @@ test('malformed AI JSON cannot hide a legacy answer or manufacture a zero mark',
     assert.equal(f.d.querySelector('#btnAction').disabled,false);assert.equal(f.d.querySelector('#scoreDisplay').textContent,'');
    }
   }finally{f.close();}
+ }
+});
+
+test('adaptive mock stops on safety and age decisions while retaining ordinary service fallback', {skip:!JSDOM}, async () => {
+ for (const lang of ['fr','it','pl']) {
+  const f = await fixture(lang);
+  try {
+   f.w.startMockExam();
+   if (lang !== 'fr') {
+    f.d.querySelector('#mockContext').value = 'A fictional classroom practice topic.';
+    f.w.beginMockExam();
+   }
+   const answer = 'A fictional learner answer.';
+   const input = f.d.querySelector('#userInput');
+   const question = f.d.querySelector('#qDisplay');
+   const firstQuestion = question.textContent;
+   input.value = answer;
+   for (const code of ['SAFETY_SUPPORT','SAFETY_BLOCKED','SAFETY_UNAVAILABLE','AGE_RESTRICTED']) {
+    f.w.callJSONAI = async () => { throw Object.assign(new Error(code),{code}); };
+    await assert.rejects(f.w.submitMockAnswer(answer), {code});
+    assert.equal(question.textContent,firstQuestion);
+    assert.equal(input.value,answer);
+   }
+   f.w.callJSONAI = async () => { throw Object.assign(new Error('Network failed'),{code:'NETWORK'}); };
+   await f.w.submitMockAnswer(answer);
+   assert.notEqual(question.textContent,firstQuestion);
+   assert.equal(input.value,'');
+  } finally { f.close(); }
+ }
+});
+
+test('Polish mock discards an informal follow-up and keeps a formal question', {skip:!JSDOM}, async () => {
+ const answer = 'Po szkole chciałabym studiować biologię.';
+ for (const [question,expected] of [
+  ['Jakie zwierzęta interesują Cię najbardziej?',false],
+  ['Jakie zwierzęta interesują Panią najbardziej?',true]
+ ]) {
+  const f = await fixture('pl');
+  try {
+   f.w.startMockExam();
+   f.d.querySelector('#mockContext').value = 'A fictional portfolio about biology.';
+   f.w.beginMockExam();
+   f.w.callJSONAI = async () => ({question});
+   await f.w.submitMockAnswer(answer);
+   assert.equal(f.d.querySelector('#qDisplay').textContent.includes(question),expected);
+  } finally { f.close(); }
  }
 });

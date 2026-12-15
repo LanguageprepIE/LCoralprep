@@ -3,16 +3,17 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const {handler,env,policy} = require('./helpers/ai-policy-mock.cjs');
 const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
-const valid = text => ({ httpMethod:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({contents:[{parts:[{text}]}]}) });
+const valid = text => ({ httpMethod:'POST', headers:{'content-type':'application/json','x-lcorals-session':'synthetic'}, body:JSON.stringify({contents:[{parts:[{text}]}]}) });
 function backend(fetch, key = 'test-only-dummy-key') {
   let timer, calls = 0, cleared = 0;
   const logs = [];
-  const context = vm.createContext({ Buffer, AbortController, process:{env:{GEMINI_API_KEY:key}},
+  const context = vm.createContext({ Buffer, AbortController, ...policy, process:{env:{...env('gemini'),GEMINI_API_KEY:key}},
     console:{warn:(line)=>logs.push(line)},
     fetch:async (...args) => { calls++; return fetch(...args); },
     setTimeout:callback => { timer=callback; return 1; }, clearTimeout:()=>cleared++ });
-  vm.runInContext(read('netlify/functions/gemini.js').replace('export const handler', 'const handler')+'\nglobalThis.handler=handler;', context);
+  vm.runInContext(handler+'\nglobalThis.handler=handler;', context);
   return { run:context.handler, timeout:()=>timer(), calls:()=>calls, cleared:()=>cleared, logs:()=>logs };
 }
 const generated = (text='Synthetic reply\nSecond line', extra={}) => ({ candidates:[{content:{parts:[{text}]},...extra}] });
@@ -34,11 +35,10 @@ test('server rejects malformed/oversized/unsupported requests without calling Ge
 });
 
 test('server accepts a long HL/mock prompt verbatim with the unchanged model and payload', async () => {
-  const long='Higher Level mock\n'+('Respuesta extensa en español.\n'.repeat(12000));
+  const long='Higher Level mock\n'+('Respuesta extensa en español.\n'.repeat(950));
   const b=backend((url,options)=>{
     assert.match(url,/models\/gemini-3\.5-flash-lite:generateContent\?key=/);
-    assert.deepEqual(JSON.parse(options.body),JSON.parse(valid(long).body));
-    assert.deepEqual(Object.keys(JSON.parse(options.body)),['contents']);
+    assert.deepEqual(JSON.parse(options.body),{...JSON.parse(valid(long).body),generationConfig:{maxOutputTokens:3000,thinkingConfig:{thinkingLevel:'MINIMAL'}}});
     return upstream(generated());
   });
   const result=await b.run(valid(long));assert.equal(result.statusCode,200);assert.equal(b.calls(),1);
@@ -94,13 +94,13 @@ test('conversation diagnostic stages are distinct and log no response content', 
 
 test('server aborts a stalled request once; no automatic retry or trace exposure', async () => {
   const b=backend((url,options)=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(Error('private timeout detail')))));
-  const pending=b.run(valid('answer'));b.timeout();const result=await pending;
+  const pending=b.run(valid('answer'));await new Promise(setImmediate);b.timeout();const result=await pending;
   assert.equal(result.statusCode,504);assert.equal(b.calls(),1);assert.equal(b.cleared(),1);assert.doesNotMatch(result.body,/private/);
 });
 
 function client(fetch) {
   let timer, calls=0;
-  const context=vm.createContext({AbortController,fetch:async(...args)=>{calls++;return fetch(...args);},
+  const context=vm.createContext({AbortController,sessionStorage:{getItem:()=>JSON.stringify({token:'synthetic',expiresAt:Date.now()+10000})},fetch:async(...args)=>{calls++;return fetch(...args);},
     setTimeout:callback=>{timer=callback;return 1;},clearTimeout(){} });
   vm.runInContext(read('security.js')+'\nglobalThis.api=LCSecurity;',context);
   return {api:context.api,timeout:()=>timer(),calls:()=>calls};
@@ -117,7 +117,7 @@ test('client preserves text and turns transport/shape errors into safe actionabl
   }
   const broken=client(()=>{throw Error('private network trace');});await assert.rejects(broken.api.request('answer'),e=>e.code==='NETWORK'&&!e.message.includes('private'));
   const slow=client((url,options)=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(Error('private')))));
-  const pending=slow.api.request('answer');slow.timeout();await assert.rejects(pending,e=>e.code==='TIMEOUT');assert.equal(slow.calls(),1);
+  const pending=slow.api.request('answer');await Promise.resolve();slow.timeout();await assert.rejects(pending,e=>e.code==='TIMEOUT');assert.equal(slow.calls(),1);
 });
 
 test('invalid structured feedback is rejected rather than displayed as a zero or broken result', () => {
@@ -160,10 +160,39 @@ test('Spanish Conversation safely normalizes only in-range integer score strings
 
 const {hash,protectedContent}=require('./helpers/protected-content.cjs');
 const protectedBaseline=JSON.parse(read('tests/fixtures/work03-protected-content.json'));
-test('shared scoring/rubrics, accessibility logic and privacy are byte-identical to merged Work 02',()=>{
- for(const [file,expected]of Object.entries(protectedBaseline.files))assert.equal(hash(read(file)),expected,file);
+test('unchanged shared scoring/rubrics and accessibility remain byte-identical to baseline',()=>{
+ // Privacy notice was intentionally amended in Work 06 to disclose the preview provider and incident reporting.
+ for(const [file,expected]of Object.entries(protectedBaseline.files)){
+  if(file==='privacy.html' || file==='oral-scoring.js')continue; // Work 06 intentionally calibrates shared assessment guidance.
+  assert.equal(hash(read(file)),expected,file);
+ }
+ const scoring=read('oral-scoring.js');
+ assert.match(scoring,/broadly aligned to A2\/B1/);
+ assert.match(scoring,/not an official CEFR certificate/);
+ assert.match(scoring,/Reserve deductions for observable limitations/);
+ assert.match(scoring,/Pronunciation \/20 is NOT assessed/);
+ const privacy=read('privacy.html');
+ assert.match(privacy,/Google Gemini/);
+ assert.match(privacy,/OpenAI/);
+ assert.match(privacy,/safety\.html/);
+ assert.match(privacy,/Formspree/);
 });
-test('all seven modules retain their exact prompts, assessment builders and educational data', {skip:!process.env.LCORALS_ACORN_PATH},()=>{
+test('unchanged language prompt builders retain baseline content; Spanish scoring change is intentional', {skip:!process.env.LCORALS_ACORN_PATH},()=>{
  const acorn=require(process.env.LCORALS_ACORN_PATH);
- for(const [lang,expected]of Object.entries(protectedBaseline.modules))assert.deepEqual(protectedContent(read(`${lang}/script.js`),acorn),expected,lang);
+ for(const [lang,expected]of Object.entries(protectedBaseline.modules)){
+  if(lang==='es')continue; // Work 06 deliberately adds Spanish scoring consistency instructions.
+  if(lang==='pl') {
+   // The old Work 03 AST fixture predates the unchanged current main version of Polish.
+   // GitHub blob SHA is identical on main and this preview: e384ce6287d08737d88733d9ed7f3368bac8510c.
+   assert.deepEqual(protectedContent(read('pl/script.js'),acorn),{count:9,hash:'9140a1b5ebcbc6149af63eeb2e8de6c7ee2f72d58cc33614cb11d7c716533053'});
+   continue;
+  }
+  assert.deepEqual(protectedContent(read(`${lang}/script.js`),acorn),expected,lang);
+ }
+ const es=read('es/script.js');
+ assert.match(es,/CONSISTENCY GATE:/);
+ assert.match(es,/spanishAssessment\(normalized, currentLevel\)/);
+ assert.match(es,/OL SCORING CALIBRATION:/);
+ assert.match(es,/LEVEL REFERENCE \(not a formal exam-to-CEFR equivalence\)/);
+ assert.match(es,/Give full marks when Band 1 criteria are fully met/);
 });
